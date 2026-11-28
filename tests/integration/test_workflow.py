@@ -159,7 +159,10 @@ def test_raw_sql_execution_rejects_tampered_manifest(
     a = workflow.plan_raw_sql("Show transactions by channel.", _Drafts(SAFE))
     workflow.approve(a.run_id)
     manifest = tmp_path / "runs" / a.run_id / "manifest.json"
-    state = json.loads(manifest.read_text(encoding="utf-8"))
+    approved_manifest = manifest.read_bytes()
+    approval = manifest.with_name("approval.json")
+    original_token = approval.read_bytes()
+    state = json.loads(approved_manifest)
     query = state["artifact"]["query"]
     if tamper == "sql":
         query["sql_template"] = UNSAFE
@@ -168,6 +171,10 @@ def test_raw_sql_execution_rejects_tampered_manifest(
     manifest.write_text(json.dumps(state), encoding="utf-8")
     with pytest.raises(AnalysisError, match="APPROVAL_REQUIRED"):
         workflow.execute(a.run_id)
+    assert approval.read_bytes() == original_token
+    manifest.write_bytes(approved_manifest)
+    assert workflow.execute(a.run_id).status == "succeeded"
+    assert not approval.exists()
 
 
 def test_raw_sql_runtime_rejection_records_gate_evidence(
