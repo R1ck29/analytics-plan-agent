@@ -5,9 +5,6 @@ from dataclasses import dataclass, field
 from datetime import date
 from decimal import Decimal, InvalidOperation
 
-import sqlglot
-from sqlglot import exp
-
 from ..domain.errors import AnalysisError
 from ..domain.models import (
     AnalysisIntent,
@@ -31,6 +28,7 @@ from ..sql.compiler import (
     compile_query,
     periods,
 )
+from ..sql.gate_models import RuntimeGuardReport, StaticGateReport
 from ..sql.safety import check_query
 
 type Runner = Callable[[CompiledQuery], QueryResult]
@@ -100,11 +98,6 @@ class Controls:
         keys = int(_decimal(row["distinct_keys"])) if distinct else population
         return population, keys
 
-    def fact_count(self, scan: FactScan, join: bool) -> int:
-        source = scan.population(include_filters=False, join_dim=join)
-        tables = {scan.table, DIM} if join else {scan.table}
-        return self.counts("SELECT {projection} " + source, scan.bindings, tables)[0]
-
     def raw_groups(self, scan: FactScan) -> int:
         grain = ", ".join(scan.dimension(d) for d in scan.plan.dimensions)
         source = scan.population()
@@ -114,94 +107,84 @@ class Controls:
         )[1]
 
 
-def _cardinalities(
-    plan: AnalysisPlan, query: CompiledQuery, controls: Controls, audit: Audit
+def _check_suppression_warnings(
+    plan: AnalysisPlan,
+    query: CompiledQuery,
+    controls: Controls,
+    audit: Audit,
+    guard: RuntimeGuardReport | None,
+    static: StaticGateReport,
 ) -> None:
-    """Measure both sides of joins and the actual pre-aggregation CTEs before their join."""
-    facts = set(query.referenced_tables) & {TXN, SESS}
-    ratios: list[float] = []
-    if DIM in query.referenced_tables:
-        rows, keys = controls.counts(
-            "SELECT {projection} FROM dim_merchants AS d",
-            Bindings(),
-            {DIM},
-            "d.merchant_id",
-        )
-        ratios.append(rows / max(keys, 1) if rows else 1.0)
-        for table in sorted(facts):
-            for _, period in periods(plan):
-                counts = [
-                    controls.fact_count(
-                        FactScan(table, plan, period, controls.catalog, Bindings()),
-                        join,
-                    )
-                    for join in (False, True)
-                ]
-                ratios.append(counts[1] / counts[0] if counts[0] else 1.0)
-    if plan.dimensions or len(facts) == 2:
-        ast = sqlglot.parse_one(query.sql_template, read="duckdb", into=exp.Select)
-        offset = 0
-        fact_rows: list[int] = []
-        chain_tables: set[str] = set()
-        for cte in ast.ctes:
-            if cte.alias not in {"txn_agg", "sess_agg", "grouped"}:
-                continue
-            physical = {t.name for t in cte.this.find_all(exp.Table)} & set(
-                query.referenced_tables
-            )
-            if not physical:
-                continue
-            table = next(iter(physical & facts))
-            sql = cte.this.sql(dialect="duckdb")
-            count = len(list(cte.this.find_all(exp.Placeholder)))
-            bindings = Bindings(query.params[offset : offset + count].copy())
-            offset += count
-            grain_sql = ", ".join(["period_label", *plan.dimensions])
-            rows, grains = controls.counts(
-                "SELECT {projection} FROM buckets",
-                bindings,
-                physical,
-                f"({grain_sql})",
-                ctes=f"buckets AS ({sql})",
-            )
-            ratios.append(rows / max(grains, 1) if rows else 1.0)
-            fact_rows.append(rows)
-            chain_tables |= physical
-            if plan.dimensions:
-                unfiltered = sum(
-                    controls.raw_groups(
-                        FactScan(table, plan, period, controls.catalog, Bindings())
-                    )
-                    for _, period in periods(plan)
-                )
-                if unfiltered > rows:
-                    audit.warn(
-                        "SMALL_GROUP_SUPPRESSED",
-                        "Groups below the distinct-user threshold were omitted.",
-                    )
-        if len(facts) == 2 and plan.dimensions:
-            # A key that survives in one fact but not the other is suppressed
-            # by the combining join; count the combined grain independently.
-            chain = ", ".join(
-                f"{cte.alias} AS ({cte.this.sql(dialect='duckdb')})"
-                for cte in ast.ctes
-                if cte.alias in {"txn_agg", "sess_agg", "grouped"}
-            )
-            combined = controls.counts(
-                "SELECT {projection} FROM grouped",
-                Bindings(query.params[:offset].copy()),
-                chain_tables,
-                ctes=chain,
-            )[0]
-            if combined < max(fact_rows, default=0):
-                audit.warn(
-                    "SMALL_GROUP_SUPPRESSED",
-                    "Groups below the distinct-user threshold were omitted.",
-                )
-    audit.fanout = max(ratios, key=lambda r: abs(r - 1)) if ratios else None
-    audit.check(
-        "JOIN Fan-Out Check", all(r == 1 for r in ratios), "JOIN_FANOUT_DETECTED"
+    if not plan.dimensions:
+        return
+    # A key absent from one input is suppressed at an equal-grain INNER JOIN.
+    equal = {
+        f"{j.left_cte}/{j.right_cte}"
+        for j in static.cte_joins
+        if j.classification == "equal_grain"
+    }
+    missing = guard is not None and any(
+        m.probe_kind == "cte_join_cardinality"
+        and m.target in equal
+        and m.n_joined_or_distinct < max(m.n_left, m.n_right or 0)
+        for m in guard.measurements
     )
+    facts = set(query.referenced_tables) & {TXN, SESS}
+    for table in sorted(facts):
+        for label, period in periods(plan):
+            scan = FactScan(table, plan, period, controls.catalog, Bindings())
+            groups = controls.raw_groups(scan)
+            scan = FactScan(table, plan, period, controls.catalog, Bindings())
+            metric = "transactions" if table == TXN else "sessions"
+            aggregate = scan.aggregate([metric], label)
+            tables = {table, DIM} if scan.joins_dimension else {table}
+            surviving = controls.counts(
+                "SELECT {projection} FROM buckets",
+                scan.bindings,
+                tables,
+                ctes=f"buckets AS ({aggregate})",
+            )[0]
+            missing |= surviving < groups
+    if missing:
+        audit.warn(
+            "SMALL_GROUP_SUPPRESSED",
+            "Groups below the distinct-user threshold were omitted.",
+        )
+
+
+def _record_guard(guard: RuntimeGuardReport, audit: Audit) -> None:
+    audit.fanout = guard.fanout_ratio
+    audit.check("JOIN Fan-Out Check", guard.passed, "JOIN_FANOUT_DETECTED")
+
+
+def verify_raw_sql(
+    query: CompiledQuery,
+    result: QueryResult,
+    catalog: SemanticCatalog,
+    runtime_guard: RuntimeGuardReport,
+) -> VerificationReport:
+    audit = Audit()
+    check_query(query, catalog)
+    _record_guard(runtime_guard, audit)
+    forbidden = {c.casefold() for c in catalog.raw["forbidden_output_columns"]}
+    columns = [c.casefold() for c in result.columns]
+    valid = (
+        result.columns == query.output_columns
+        and len(columns) == len(set(columns))
+        and not forbidden.intersection(columns)
+        and 0
+        <= result.row_count
+        == len(result.rows)
+        <= catalog.raw["policies"]["max_result_rows"]
+        and all(row.keys() == set(result.columns) for row in result.rows)
+        and all(
+            not isinstance(v, (Decimal, float)) or Decimal(str(v)).is_finite()
+            for row in result.rows
+            for v in row.values()
+        )
+    )
+    audit.check("Result contract", valid, "RESULT_CONTRACT_FAILED")
+    return audit.report()
 
 
 def _validate_rows(
@@ -314,11 +297,13 @@ def verify(
     result: QueryResult,
     catalog: SemanticCatalog,
     run: Runner,
+    *,
+    runtime_guard: RuntimeGuardReport | None = None,
 ) -> VerificationReport:
     """Fail closed on malformed rows. The runner applies the AST gate to each control."""
     audit = Audit()
     try:
-        check_query(query, catalog)
+        static = check_query(query, catalog)
     except AnalysisError as err:
         audit.check("SQL Safety Gate", False, err.code)
         return audit.report()
@@ -332,8 +317,12 @@ def verify(
         return audit.report()
     controls = Controls(catalog, run)
     try:
-        _cardinalities(plan, query, controls, audit)
+        if runtime_guard is not None:
+            _record_guard(runtime_guard, audit)
         if audit.checks[-1].passed:
+            _check_suppression_warnings(
+                plan, query, controls, audit, runtime_guard, static
+            )
             _validate_rows(plan, result, catalog, audit)
             _reconcile(plan, result, controls, audit)
     except AnalysisError:
@@ -342,4 +331,7 @@ def verify(
         # Preserve stable executor/safety errors; only malformed aggregate values
         # and inconsistent scalar control shapes belong to the result contract.
         audit.check("Result contract", False, "RESULT_CONTRACT_FAILED")
+    if runtime_guard is None and static.planned_probes:
+        # A joined query without runtime proof is never trusted.
+        audit.check("JOIN Fan-Out Check", False, "JOIN_FANOUT_DETECTED")
     return audit.report()

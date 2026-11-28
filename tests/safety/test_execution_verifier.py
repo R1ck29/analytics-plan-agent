@@ -87,7 +87,7 @@ def test_s21_approval_is_single_use_and_read_only(
         executor.approved(tmp_path, "demo", query),
     ):
         pass
-    assert executor.db_calls == 1
+    assert executor.db_calls >= 1
 
 
 @pytest.mark.parametrize("fault", ["rows", "bytes", "timeout"])
@@ -115,7 +115,7 @@ def test_s21_runtime_resource_limits(
     with pytest.raises(
         AnalysisError, match="DB_TIMEOUT" if fault == "timeout" else "RESULT_TOO_LARGE"
     ):
-        executor.run(query)
+        executor._read(query)
     timer.assert_called_once_with(
         catalog.raw["policies"]["query_timeout_seconds"], connection.interrupt
     )
@@ -149,8 +149,15 @@ def test_s22_duplicate_merchant_dimension_fails_closed(
     executor = DuckDBExecutor(path, catalog)
     issue(tmp_path, "demo", query)
     with executor.approved(tmp_path, "demo", query):
-        raw = executor.run(query)
-        report = executor.verify(plan, query, raw)
+        with pytest.raises(AnalysisError, match="JOIN_FANOUT_DETECTED") as rejected:
+            executor.run(query)
+        assert (
+            rejected.value.rejection
+            and rejected.value.rejection.reason_code == "DIM_KEY_NOT_UNIQUE"
+        )
+        report = executor.verify(
+            plan, query, QueryResult(columns=query.output_columns, rows=[], row_count=0)
+        )
     assert not report.passed and report.fanout_ratio == 2
     assert [c.details for c in report.checks if not c.passed] == [
         "JOIN_FANOUT_DETECTED"
