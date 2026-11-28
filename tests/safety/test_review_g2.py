@@ -8,16 +8,18 @@ static gate before its fix.
 import re
 from collections.abc import Callable, Iterator
 from datetime import date
+from pathlib import Path
 from typing import Literal
 
 import duckdb
 import pytest
 import sqlglot
+from sqlglot import exp
 
 from analytics_plan_agent.domain.errors import AnalysisError
 from analytics_plan_agent.domain.models import CompiledQuery, SqlParameter
 from analytics_plan_agent.semantic.catalog import SemanticCatalog
-from analytics_plan_agent.sql import gate_l1, gate_l2
+from analytics_plan_agent.sql import gate_l1, gate_l2, gate_l3
 from analytics_plan_agent.sql.gate_models import ColumnType, RawSqlDraft
 from analytics_plan_agent.sql.safety import build_raw_query, check_query_static
 
@@ -343,3 +345,62 @@ def test_static_output_types_match_duckdb() -> None:
                 assert static.raw == bound[0][1], (sql, left, right)
                 checked += 1
     assert checked > 500
+
+
+# L3 sweep: DESCRIBE calls and probe prefixes ran SQLGlot's regeneration of
+# each CTE rather than the source text DuckDB executes.
+L3_UNION_JOIN = MINOR_1.replace(
+    "CAST(COUNT(1) AS FLOAT) / CAST(1 AS FLOAT)",
+    "CAST(COUNT(1) AS DOUBLE) / CAST(1 AS DOUBLE)",
+)
+DB = Path("data/generated/ci_small.duckdb")
+
+
+@pytest.fixture(scope="module")
+def db(request: pytest.FixtureRequest) -> Iterator[duckdb.DuckDBPyConnection]:
+    path = DB if DB.exists() else request.getfixturevalue("small_db")
+    con = duckdb.connect(str(path), read_only=True)
+    yield con
+    con.close()
+
+
+@BUILDS
+def test_runtime_guard_runs_cte_source_text(
+    catalog: SemanticCatalog,
+    db: duckdb.DuckDBPyConnection,
+    build: Build,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    executed: list[str] = []
+    execute = gate_l3.SnapshotGuard.execute
+
+    def record(
+        self: gate_l3.SnapshotGuard, sql: str, params: list[SqlParameter]
+    ) -> list[tuple[object, ...]]:
+        executed.append(sql)
+        return execute(self, sql, params)
+
+    def unrendered(*args: object, **kwargs: object) -> str:
+        raise AssertionError("a CTE was rendered from the AST")
+
+    monkeypatch.setattr(gate_l3.SnapshotGuard, "execute", record)
+    monkeypatch.setattr(exp.CTE, "sql", unrendered)
+    query = build(L3_UNION_JOIN)
+    report = gate_l3.check_query_runtime(query, catalog, db)
+    assert report.passed, report.rejection
+    template = query.sql_template
+    branches = template.split("WITH u AS (")[1].split("), b AS (")[0]
+    for branch in [*branches.strip().split("\n  UNION ALL\n"), "SELECT 'p1' AS tag"]:
+        assert any(branch.strip() in sql for sql in executed), branch
+
+
+def test_cte_spans_disagreeing_with_the_ast_fail_closed() -> None:
+    sql = compiled(L3_UNION_JOIN).sql_template
+    tree = sqlglot.parse_one(sql.replace("?", "1"), read="duckdb")
+    assert isinstance(tree, exp.Select)
+    ctes = tree.ctes
+    with pytest.raises(AnalysisError) as err:
+        gate_l3._cte_sources(sql, ctes[::-1])
+    assert err.value.rejection is not None
+    assert err.value.rejection.reason_code == "TYPE_DRIFT_DETECTED"
+    assert err.value.rejection.sub_reason == "SOURCE_SPAN_MISMATCH"

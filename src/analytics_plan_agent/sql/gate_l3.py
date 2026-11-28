@@ -9,14 +9,16 @@ from time import monotonic
 from typing import Any, Never
 
 import duckdb
+import sqlglot
 from sqlglot import exp
+from sqlglot.tokens import TokenType
 
 from ..domain.errors import AnalysisError
 from ..domain.models import CompiledQuery, SqlParameter
 from ..semantic.catalog import SemanticCatalog
 from .compiler import DIM, SESS, TXN
 from .fingerprint import fingerprint
-from .gate_l1 import parse_query
+from .gate_l1 import number_slots, parse_query
 from .gate_l2 import analyze_grains
 from .gate_models import (
     ColumnType,
@@ -95,16 +97,95 @@ def _terms(node: exp.Expr) -> Iterator[exp.Expr]:
         yield node
 
 
-def _prefix(body: exp.Expr, ctes: list[exp.CTE]) -> str:
-    """Retain only transitive dependencies, in original declaration order."""
+@dataclass(frozen=True)
+class _CteSource:
+    """Source text, with numbered slots, of one CTE and of its UNION branches."""
+
+    definition: str
+    body: str
+    branches: tuple[str, ...]
+
+
+def _source_drift() -> Never:
+    _fail("TYPE_DRIFT_DETECTED", sub_reason="SOURCE_SPAN_MISMATCH")
+
+
+def _cte_sources(sql: str, ctes: list[exp.CTE]) -> dict[str, _CteSource]:
+    """Slice every CTE definition and UNION branch out of the source text.
+
+    SQLGlot regenerates SQL from its AST, which may not be the text DuckDB
+    executes. DESCRIBE calls and probe prefixes therefore run the source spans,
+    located by tokens; a span list that disagrees with the AST fails closed.
+    """
+    if not ctes:
+        return {}
+    numbered, _ = number_slots(sql)
+    tokens = sqlglot.Dialect.get_or_raise("duckdb").tokenize(numbered)
+
+    def text(first: int, last: int) -> str:
+        return numbered[tokens[first].start : tokens[last].end + 1]
+
+    sources = {}
+    try:
+        if tokens[0].token_type != TokenType.WITH:
+            _source_drift()
+        i = 1
+        for n, cte in enumerate(ctes):
+            if n:
+                if tokens[i].token_type != TokenType.COMMA:
+                    _source_drift()
+                i += 1
+            name, alias, opening = tokens[i : i + 3]
+            if (
+                name.token_type not in (TokenType.VAR, TokenType.IDENTIFIER)
+                or name.text.casefold() != cte.alias.casefold()
+                or alias.token_type != TokenType.ALIAS
+                or opening.token_type != TokenType.L_PAREN
+            ):
+                _source_drift()
+            depth, start, j = 0, i + 3, i + 2
+            branches = []
+            while True:
+                kind = tokens[j].token_type
+                depth += (kind == TokenType.L_PAREN) - (kind == TokenType.R_PAREN)
+                if depth == 0:
+                    break
+                if depth == 1 and kind == TokenType.UNION:
+                    branches.append(text(start, j - 1))
+                    following = tokens[j + 1].token_type
+                    start = j + 1 + (following in (TokenType.ALL, TokenType.DISTINCT))
+                j += 1
+            branches.append(text(start, j - 1))
+            if len(branches) != len(list(_branches(cte.this))):
+                _source_drift()
+            sources[cte.alias.casefold()] = _CteSource(
+                text(i, j), text(i + 3, j - 1), tuple(branches)
+            )
+            i = j + 1
+    except IndexError:
+        _source_drift()
+    return sources
+
+
+def _prefix(
+    body: exp.Expr,
+    ctes: list[exp.CTE],
+    sources: dict[str, _CteSource],
+    text: str | None = None,
+) -> str:
+    """Retain only transitive dependencies, in original declaration order.
+
+    Each definition is its source text. ``text`` is the source text of
+    ``body`` when it has one; a probe body the guard built is rendered.
+    """
     wanted = {t.name.casefold() for t in body.find_all(exp.Table)}
     definitions: list[str] = []
     for cte in reversed(ctes):
         if cte.alias.casefold() in wanted:
-            definitions.append(cte.sql("duckdb"))
+            definitions.append(sources[cte.alias.casefold()].definition)
             wanted.update(t.name.casefold() for t in cte.this.find_all(exp.Table))
     prefix = "WITH " + ", ".join(reversed(definitions)) + " " if definitions else ""
-    return prefix + body.sql("duckdb")
+    return prefix + (body.sql("duckdb") if text is None else text)
 
 
 def _bindings(sql: str, params: list[SqlParameter]) -> tuple[str, list[SqlParameter]]:
@@ -128,6 +209,7 @@ class SnapshotGuard:
     deadline: float
     on_db_call: Callable[[], None] | None
     measurements: list[ProbeMeasurement] = field(default_factory=list)
+    sources: dict[str, _CteSource] = field(default_factory=dict)
     probes: int = 0
 
     def execute(self, sql: str, params: list[SqlParameter]) -> list[tuple]:
@@ -189,16 +271,25 @@ class SnapshotGuard:
             ):
                 _fail("TYPE_DRIFT_DETECTED", "<root>", "OUTPUT_NAME_MISMATCH")
         schemas = {}
+        self.sources = _cte_sources(self.query.sql_template, tree.ctes)
         for i, cte in enumerate(tree.ctes):
             scope = cte.alias.casefold()
+            source = self.sources[scope]
             def_schema = self.schema(
-                *_bindings(_prefix(cte.this, tree.ctes[:i]), self.query.params), scope
+                *_bindings(
+                    _prefix(cte.this, tree.ctes[:i], self.sources, source.body),
+                    self.query.params,
+                ),
+                scope,
             )
             schemas[scope] = def_schema
             if isinstance(cte.this, exp.Union):
-                for branch in _branches(cte.this):
+                for branch, text in zip(
+                    _branches(cte.this), source.branches, strict=True
+                ):
                     sql, params = _bindings(
-                        _prefix(branch, tree.ctes[:i]), self.query.params
+                        _prefix(branch, tree.ctes[:i], self.sources, text),
+                        self.query.params,
                     )
                     if list(self.schema(sql, params, scope).items()) != list(
                         def_schema.items()
@@ -209,7 +300,7 @@ class SnapshotGuard:
     def probe(self, body: exp.Expr, ctes: list[exp.CTE], width: int) -> tuple[int, ...]:
         if self.probes >= self.catalog.raw["policies"]["max_runtime_probes"]:
             _fail("QUERY_TOO_COMPLEX")
-        sql, params = _bindings(_prefix(body, ctes), self.query.params)
+        sql, params = _bindings(_prefix(body, ctes, self.sources), self.query.params)
         sql += " LIMIT ?"
         params.append(SqlParameter(kind="integer", source="limit", value=1))
         probe = self.query.model_copy(update={"sql_template": sql, "params": params})

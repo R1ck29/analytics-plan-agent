@@ -94,6 +94,23 @@ def _reject(reason: str) -> NoReturn:
     reject(reason, layer=GateLayer.L1_SYNTAX)
 
 
+def number_slots(sql: str) -> tuple[str, list[Token]]:
+    """Number the positional ``?`` slots ``$1..$k`` in a private copy of ``sql``.
+
+    AST traversal order differs from execution order (notably in WITH ... SELECT
+    ... LIMIT), so every later stage names a slot by its source position. Also
+    returns the tokens of ``sql`` itself.
+    """
+    tokens = sqlglot.Dialect.get_or_raise("duckdb").tokenize(sql)
+    slots = [t for t in tokens if t.token_type == TokenType.PLACEHOLDER]
+    start = 0
+    parts = []
+    for number, token in enumerate(slots):
+        parts.extend([sql[start : token.start], f"${number + 1}"])
+        start = token.end + 1
+    return "".join(parts) + sql[start:], tokens
+
+
 def _parse(sql: str, params: list[SqlParameter]) -> tuple[exp.Select, list[Token]]:
     if len(sql) > 50000:
         _reject("PARAM_MISMATCH")
@@ -107,18 +124,10 @@ def _parse(sql: str, params: list[SqlParameter]) -> tuple[exp.Select, list[Token
         _reject("SQL_COMMENT_FORBIDDEN")
     if "$" in sql:
         _reject("PARAM_MISMATCH")
-    # Number positional placeholders in a private parse copy. AST traversal order
-    # differs from execution order (notably in WITH ... SELECT ... LIMIT).
-    tokens = sqlglot.Dialect.get_or_raise("duckdb").tokenize(sql)
-    slots = [t for t in tokens if t.token_type == TokenType.PLACEHOLDER]
-    if len(slots) != len(params):
+    numbered, tokens = number_slots(sql)
+    if sum(t.token_type == TokenType.PLACEHOLDER for t in tokens) != len(params):
         _reject("PARAM_MISMATCH")
-    start = 0
-    parts = []
-    for number, token in enumerate(slots):
-        parts.extend([sql[start : token.start], f"${number + 1}"])
-        start = token.end + 1
-    statements = sqlglot.parse("".join(parts) + sql[start:], read="duckdb")
+    statements = sqlglot.parse(numbered, read="duckdb")
     if len(statements) != 1 or not isinstance(statements[0], exp.Select):
         _reject("NON_SELECT_STATEMENT")
     return statements[0], tokens
