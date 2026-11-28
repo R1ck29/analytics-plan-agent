@@ -12,10 +12,13 @@ from typing import Literal
 
 import duckdb
 import pytest
+import sqlglot
+from sqlglot import exp
 
 from analytics_plan_agent.domain.errors import AnalysisError
 from analytics_plan_agent.domain.models import CompiledQuery, SqlParameter
 from analytics_plan_agent.semantic.catalog import SemanticCatalog
+from analytics_plan_agent.sql.gate_l2 import analyze_grains
 from analytics_plan_agent.sql.gate_models import RawSqlDraft
 from analytics_plan_agent.sql.safety import build_raw_query, check_query_static
 
@@ -162,3 +165,99 @@ def test_major1_literal_units_still_join(
 def test_raw_draft_builder_rejects_major1(catalog: SemanticCatalog) -> None:
     with pytest.raises(AnalysisError, match="SQL_SAFETY_REJECTED"):
         build_raw_query(RawSqlDraft(sql=MAJOR_1), catalog)
+
+
+# MAJOR 2, verbatim: x and X are one alias to DuckDB but two to SQLGlot.
+MAJOR_2 = """WITH a AS (
+  SELECT f.channel AS ch, f.region AS rg, COUNT(1) AS n
+  FROM fact_transactions AS f
+  WHERE f.txn_date >= DATE '2026-04-01' AND f.txn_date < DATE '2026-07-01'
+  GROUP BY 1, 2 HAVING COUNT(DISTINCT f.user_id) >= 20
+), b AS (
+  SELECT s.channel AS ch, s.region AS rg, COUNT(1) AS m
+  FROM fact_sessions AS s
+  WHERE s.session_date >= DATE '2026-04-01' AND s.session_date < DATE '2026-07-01'
+  GROUP BY 1, 2 HAVING COUNT(DISTINCT s.user_id) >= 20
+)
+SELECT x.ch, x.rg, x.n, X.m FROM a AS x INNER JOIN b AS X ON x.ch = X.ch LIMIT 10"""
+
+MAJOR_2_SIBLINGS = {
+    # Physical join with case-colliding aliases on the allowlisted keys.
+    "physical": (
+        "SELECT d.merchant_category, COUNT(1) AS n FROM fact_transactions AS d "
+        "LEFT JOIN dim_merchants AS D ON d.merchant_id = D.merchant_id "
+        "WHERE d.txn_date >= DATE '2026-04-01' AND d.txn_date < DATE '2026-07-01' "
+        "GROUP BY 1 HAVING COUNT(DISTINCT d.user_id) >= 20 LIMIT 10"
+    ),
+    # A CTE alias colliding with the other CTE's name.
+    "alias-vs-name": MAJOR_2.replace(
+        "FROM a AS x INNER JOIN b AS X", "FROM a AS B INNER JOIN b"
+    )
+    .replace("x.", "B.")
+    .replace("X.", "b."),
+    "quoted": MAJOR_2.replace("b AS X", 'b AS "X"'),
+}
+
+
+@BUILDS
+def test_major2_case_colliding_join_aliases_rejected(
+    catalog: SemanticCatalog, build: Build
+) -> None:
+    assert rejection(build(MAJOR_2), catalog) == ("UNSAFE_JOIN", "L1")
+
+
+@BUILDS
+@pytest.mark.parametrize("variant", MAJOR_2_SIBLINGS)
+def test_major2_alias_collision_siblings_rejected(
+    catalog: SemanticCatalog, build: Build, variant: str
+) -> None:
+    code, _ = rejection(build(MAJOR_2_SIBLINGS[variant]), catalog)
+    assert code in {"UNSAFE_JOIN", "UNAPPROVED_COLUMN"}
+
+
+def test_major2_l2_fails_closed_on_duplicate_alias(catalog: SemanticCatalog) -> None:
+    tree = sqlglot.parse_one(MAJOR_2, read="duckdb", into=exp.Select)
+    with pytest.raises(AnalysisError) as err:
+        analyze_grains(tree, catalog, [])
+    assert err.value.rejection is not None
+    assert (err.value.rejection.reason_code, err.value.rejection.layer) == (
+        "UNSAFE_JOIN",
+        "L2",
+    )
+    assert err.value.rejection.sub_reason == "DUPLICATE_SOURCE_ALIAS"
+
+
+FORWARD_JOIN = """WITH a AS (
+  SELECT b.ch AS ch, COUNT(1) AS n FROM b INNER JOIN c ON b.ch = c.ch GROUP BY 1
+), b AS (
+  SELECT f.channel AS ch, COUNT(1) AS n
+  FROM fact_transactions AS f
+  WHERE f.txn_date >= DATE '2026-04-01' AND f.txn_date < DATE '2026-07-01'
+  GROUP BY 1 HAVING COUNT(DISTINCT f.user_id) >= 20
+), c AS (
+  SELECT s.channel AS ch, COUNT(1) AS m
+  FROM fact_sessions AS s
+  WHERE s.session_date >= DATE '2026-04-01' AND s.session_date < DATE '2026-07-01'
+  GROUP BY 1 HAVING COUNT(DISTINCT s.user_id) >= 20
+)
+SELECT a.ch, a.n FROM a LIMIT 10"""
+
+
+def test_l2_fails_closed_on_any_unplanned_cte_join(catalog: SemanticCatalog) -> None:
+    # L1 rejects the forward references first; L2 must not skip the join alone.
+    assert rejection(raw(FORWARD_JOIN), catalog)[1] == "L1"
+    tree = sqlglot.parse_one(FORWARD_JOIN, read="duckdb", into=exp.Select)
+    with pytest.raises(AnalysisError) as err:
+        analyze_grains(tree, catalog, [])
+    assert err.value.rejection is not None
+    assert (err.value.rejection.reason_code, err.value.rejection.layer) == (
+        "UNCLASSIFIABLE_GRAIN",
+        "L4",
+    )
+
+
+def test_distinct_case_insensitive_aliases_still_plan(catalog: SemanticCatalog) -> None:
+    fixed = MAJOR_2.replace("b AS X", "b AS Y").replace("X.", "Y.")
+    fixed = fixed.replace("ON x.ch = Y.ch", "ON x.ch = Y.ch AND x.rg = Y.rg")
+    report = check_query_static(raw(fixed), catalog)
+    assert [j.classification for j in report.cte_joins] == ["equal_grain"]

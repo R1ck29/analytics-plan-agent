@@ -313,7 +313,7 @@ def _check_joins(select: exp.Select, scope: Scope, catalog: SemanticCatalog) -> 
         right = join.this.alias_or_name
         if (
             len(sources) != 2
-            or left == right
+            or left.casefold() == right.casefold()
             or len(select.args["joins"]) != 1
             or join.args.get("using")
             or join.method
@@ -382,6 +382,12 @@ def _check_scope(
         if column.name.casefold() in forbidden and not (counted or join_key):
             _reject("PII_COLUMN_EXPOSED")
 
+    # DuckDB resolves relation aliases case-insensitively, while SQLGlot keys
+    # scope sources by spelling: x and X would be two sources to SQLGlot but
+    # one ambiguous name to DuckDB and to the casefolded maps of L2 and L3.
+    aliases = [alias.casefold() for alias in scope.selected_sources]
+    if len(set(aliases)) != len(aliases):
+        _reject("UNSAFE_JOIN")
     columns = {}
     facts = {}
     physical = False

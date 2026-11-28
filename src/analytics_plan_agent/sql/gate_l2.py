@@ -435,8 +435,12 @@ def analyze_grains(
         expected_names = _names(branches[0], scope) if scope in needed else []
         for branch in branches:
             sources: _Bindings = {}
-            for table in _relations(branch):
+            relations = _relations(branch)
+            for table in relations:
                 name, alias = table.name.casefold(), table.alias_or_name.casefold()
+                if alias in sources:
+                    # A second binding would silently replace the first one.
+                    _unsafe(scope, "DUPLICATE_SOURCE_ALIAS", alias)
                 if name in grains:
                     sources[alias] = _Binding(grains[name].output_types, grains[name])
                 elif name in catalog.raw["tables"] and scope in needed:
@@ -446,6 +450,11 @@ def analyze_grains(
                     )
             if len(sources) == 2 and all(s.grain is not None for s in sources.values()):
                 joins.append(_plan_join(branch, scope, sources))
+            elif len(relations) == 2 and any(
+                t.name.casefold() in bodies for t in relations
+            ):
+                # Every join that reads a CTE must be planned and probed.
+                _unknown(scope)
             if scope not in needed:
                 continue
             names = _names(branch, scope)
