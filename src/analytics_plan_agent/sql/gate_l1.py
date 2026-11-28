@@ -94,7 +94,7 @@ def _reject(reason: str) -> NoReturn:
     reject(reason, layer=GateLayer.L1_SYNTAX)
 
 
-def _parse(sql: str, params: list[SqlParameter]) -> exp.Select:
+def _parse(sql: str, params: list[SqlParameter]) -> tuple[exp.Select, list[Token]]:
     if len(sql) > 50000:
         _reject("PARAM_MISMATCH")
     if ";" in sql:
@@ -121,12 +121,176 @@ def _parse(sql: str, params: list[SqlParameter]) -> exp.Select:
     statements = sqlglot.parse("".join(parts) + sql[start:], read="duckdb")
     if len(statements) != 1 or not isinstance(statements[0], exp.Select):
         _reject("NON_SELECT_STATEMENT")
-    _check_trunc_units(tokens, statements[0])
-    return statements[0]
+    return statements[0], tokens
+
+
+# Every function spelling L1 admits, with the top-level argument counts that
+# SQLGlot parses into one node holding all of them. SQLGlot silently drops
+# extra arguments of some spellings (DATE_TRUNC(u, t, x) keeps u and t) and
+# rewrites others into vocabulary nodes (DATE_TO_DATE_STR becomes CAST), so the
+# AST alone cannot show what DuckDB will execute. Any other word before "(" is
+# rejected; the node vocabulary then restricts which of these a mode admits.
+_ANY = range(1, 1 << 16)
+_CALL_ARITY: dict[str, range | tuple[int, ...]] = {
+    "AVG": (1,),
+    "CAST": (1,),
+    "COALESCE": _ANY,
+    "COUNT": (1,),
+    "DATETRUNC": (2,),
+    "DATE_TRUNC": (2,),
+    "EXTRACT": (1,),
+    "GREATEST": _ANY,
+    "IF": (3,),
+    "LEAST": _ANY,
+    "LOWER": (1,),
+    "MAX": (1,),
+    "MIN": (1,),
+    "NULLIF": (2,),
+    "ROUND": (1, 2),
+    "SUM": (1,),
+    "UPPER": (1,),
+}
+# Tokens that open a parenthesized expression, subquery or tuple, not a call.
+_GROUPING = frozenset(
+    [
+        TokenType.ALIAS,
+        TokenType.ALL,
+        TokenType.AND,
+        TokenType.BETWEEN,
+        TokenType.CASE,
+        TokenType.COMMA,
+        TokenType.DASH,
+        TokenType.DISTINCT,
+        TokenType.ELSE,
+        TokenType.EQ,
+        TokenType.FROM,
+        TokenType.GT,
+        TokenType.GTE,
+        TokenType.GROUP_BY,
+        TokenType.HAVING,
+        TokenType.IN,
+        TokenType.IS,
+        TokenType.JOIN,
+        TokenType.LIMIT,
+        TokenType.LT,
+        TokenType.LTE,
+        TokenType.L_PAREN,
+        TokenType.NEQ,
+        TokenType.NOT,
+        TokenType.ON,
+        TokenType.OR,
+        TokenType.ORDER_BY,
+        TokenType.PLUS,
+        TokenType.SELECT,
+        TokenType.SLASH,
+        TokenType.STAR,
+        TokenType.THEN,
+        TokenType.UNION,
+        TokenType.WHEN,
+        TokenType.WHERE,
+    ]
+)
+# Source tokens that carry a name or a value DuckDB reads.
+_LEAF_TOKENS = frozenset(
+    [TokenType.VAR, TokenType.IDENTIFIER, TokenType.STRING, TokenType.NUMBER]
+)
+
+
+def _arguments(tokens: list[Token], open_paren: int) -> int:
+    """Count the top-level arguments of the call whose "(" is at ``open_paren``."""
+    depth = 0
+    commas = 0
+    for i in range(open_paren, len(tokens)):
+        kind = tokens[i].token_type
+        if kind == TokenType.L_PAREN:
+            depth += 1
+        elif kind == TokenType.R_PAREN:
+            depth -= 1
+            if depth == 0:
+                empty = i == open_paren + 1
+                return 0 if empty else commas + 1
+        elif kind == TokenType.COMMA and depth == 1:
+            commas += 1
+    _reject("NON_SELECT_STATEMENT")
+
+
+def _keywords(tokens: list[Token], calls: list[int]) -> set[int]:
+    """Leaf-typed tokens SQLGlot reads as syntax rather than as a name or value.
+
+    The unit of an admitted truncation call (checked by _check_trunc_units),
+    the part of EXTRACT(part FROM x) and the words of NULLS FIRST / NULLS LAST.
+    """
+    keywords = set()
+    for i in calls:
+        name = tokens[i].text.upper()
+        extract = name == "EXTRACT" and tokens[i + 3].token_type == TokenType.FROM
+        if name in _TRUNC_CALLS or extract:
+            keywords.add(i + 2)
+    for i, token in enumerate(tokens[:-1]):
+        following = tokens[i + 1]
+        if token.text.upper() == "NULLS" and following.text.upper() in (
+            "FIRST",
+            "LAST",
+        ):
+            keywords.update((i, i + 1))
+    return keywords
+
+
+def _check_tokens(tokens: list[Token], tree: exp.Select) -> None:
+    """Prove the AST accounts for every call and every name and value of the source.
+
+    L1, L2 and L4 read the AST while DuckDB executes the source text. Each call
+    must be an admitted spelling with an admitted argument count. Each name or
+    literal token must reappear, unchanged, as an AST leaf parsed from that
+    very token, so no argument, operand or name was dropped or rewritten. The
+    AST is parsed from a copy in which the ``?`` slots are numbered ``$1..$k``;
+    ``shift`` maps source offsets to that copy.
+    """
+    calls = []
+    for i, token in enumerate(tokens[:-1]):
+        if tokens[i + 1].token_type != TokenType.L_PAREN:
+            continue
+        if token.token_type in _GROUPING:
+            continue
+        arity = _CALL_ARITY.get(token.text.upper())
+        if (
+            token.token_type != TokenType.VAR
+            or arity is None
+            or _arguments(tokens, i + 1) not in arity
+        ):
+            _reject("NON_SELECT_STATEMENT")
+        calls.append(i)
+    leaves: dict[int, str] = {}
+    for node in tree.find_all(exp.Identifier, exp.Literal):
+        start = node.meta.get("start")
+        if start is None or start in leaves:
+            _reject("NON_SELECT_STATEMENT")
+        leaves[start] = node.this
+    skip = _keywords(tokens, calls).union(calls)
+    texts = {}
+    shift = slots = 0
+    for i, token in enumerate(tokens):
+        texts[token.start + shift] = token.text
+        if token.token_type == TokenType.PLACEHOLDER:
+            slots += 1
+            shift += len(str(slots))  # "?" became "$<slots>"
+        elif (
+            token.token_type in _LEAF_TOKENS
+            and i not in skip
+            and leaves.get(token.start + shift) != token.text
+        ):
+            _reject("NON_SELECT_STATEMENT")
+    # Every leaf the AST holds was read from a source token with the same text,
+    # and every slot is still bound (slots carry no source position).
+    placeholders = {p.name for p in tree.find_all(exp.Placeholder)}
+    if any(texts.get(start) != text for start, text in leaves.items()) or (
+        placeholders != {str(n) for n in range(1, slots + 1)}
+    ):
+        _reject("NON_SELECT_STATEMENT")
 
 
 # Only spellings whose first argument is the unit. SQLGlot reads others, such
-# as TIMESTAMP_TRUNC, unit-second; their nodes then outnumber the counted calls.
+# as TIMESTAMP_TRUNC, unit-second; _check_tokens rejects those spellings.
 _TRUNC_CALLS = frozenset(["DATE_TRUNC", "DATETRUNC"])
 
 
@@ -137,10 +301,11 @@ def _check_trunc_units(tokens: list[Token], tree: exp.Select) -> None:
     the same Var it builds for ``'month'``, but DuckDB binds the identifier to a
     column, so the AST alone cannot tell a fixed unit from a per-row one.
 
-    Each counted call parses to exactly one truncation node or fails to parse,
-    and a string first argument always yields a constant unit. With as many
-    nodes as counted calls, equal totals therefore mean no call reached a
-    constant unit from anything but a string literal.
+    _check_tokens admits no other truncation spelling and only two-argument
+    calls, which SQLGlot parses to exactly one truncation node each, and a
+    string first argument always yields a constant unit. With as many nodes as
+    counted calls, equal totals therefore mean no call reached a constant unit
+    from anything but a string literal.
     """
     calls = literal = 0
     for i, token in enumerate(tokens[:-2]):
@@ -507,7 +672,7 @@ def parse_query(
     ):
         _reject("PARAM_MISMATCH")
     try:
-        tree = _parse(query.sql_template, params)
+        tree, tokens = _parse(query.sql_template, params)
         # Recursive CTEs are unbounded by construction; LIMIT does not cap work.
         if any(w.args.get("recursive") for w in tree.find_all(exp.With)):
             _reject("NON_SELECT_STATEMENT")
@@ -524,6 +689,8 @@ def parse_query(
             _check_scope(scope, catalog, params, mode, tables)
             for scope in traverse_scope(tree)
         )
+        _check_tokens(tokens, tree)
+        _check_trunc_units(tokens, tree)
         nodes = _RAW_SQL_NODES if mode == GateMode.RAW_SQL else _COMPILED_NODES
         for limit in tree.find_all(exp.Limit):
             cap = _integer(limit.expression, params, "limit", mode)
