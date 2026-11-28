@@ -16,7 +16,6 @@ from sqlglot.errors import SqlglotError
 from analytics_plan_agent.domain.errors import AnalysisError
 from analytics_plan_agent.domain.models import DimensionId, MetricId
 
-
 from ..sql.gate_models import ColumnType
 
 

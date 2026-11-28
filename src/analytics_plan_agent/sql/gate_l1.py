@@ -1,0 +1,472 @@
+"""Check SQL and its positional bindings independently of compiler metadata."""
+
+import re
+from datetime import date, timedelta
+from decimal import Decimal
+from typing import NoReturn
+
+import sqlglot
+from sqlglot import exp
+from sqlglot.errors import SqlglotError
+from sqlglot.optimizer.scope import Scope, traverse_scope
+from sqlglot.tokens import TokenType
+
+from ..domain.errors import AnalysisError
+from ..domain.models import CompiledQuery, SqlParameter
+from ..semantic.catalog import SemanticCatalog
+from .gate_models import GateLayer, GateMode, reject
+
+# A closed expression vocabulary also excludes side-effecting scalar functions.
+_COMPILED_NODES = frozenset(
+    [
+        "alias",
+        "and",
+        "cast",
+        "coalesce",
+        "column",
+        "count",
+        "cte",
+        "datatype",
+        "distinct",
+        "div",
+        "eq",
+        "from",
+        "greatest",
+        "group",
+        "gte",
+        "having",
+        "identifier",
+        "in",
+        "join",
+        "limit",
+        "literal",
+        "lt",
+        "not",
+        "nullif",
+        "order",
+        "ordered",
+        "paren",
+        "placeholder",
+        "select",
+        "sum",
+        "table",
+        "tablealias",
+        "timestamptrunc",
+        "tuple",
+        "union",
+        "var",
+        "where",
+        "with",
+    ]
+)
+
+
+_RAW_SQL_NODES = _COMPILED_NODES | frozenset(
+    [
+        "add",
+        "sub",
+        "mul",
+        "neg",
+        "avg",
+        "min",
+        "max",
+        "gt",
+        "lte",
+        "neq",
+        "is",
+        "null",
+        "between",
+        "or",
+        "boolean",
+        "case",
+        "if",
+        "round",
+        "least",
+        "extract",
+        "lower",
+        "upper",
+        "datetrunc",
+    ]
+)
+
+
+def _reject(reason: str) -> NoReturn:
+    reject(reason, layer=GateLayer.L1_SYNTAX)
+
+
+def _parse(sql: str, params: list[SqlParameter]) -> exp.Select:
+    if len(sql) > 50000:
+        _reject("PARAM_MISMATCH")
+    if ";" in sql:
+        _reject("MULTI_STATEMENT")
+    if any(marker in sql for marker in ("--", "/*", "#")):
+        _reject("SQL_COMMENT_FORBIDDEN")
+    # DuckDB reads the template as a C string and silently drops text after NUL,
+    # while sqlglot parses past it, so the two would check different statements.
+    if "\x00" in sql:
+        _reject("SQL_COMMENT_FORBIDDEN")
+    if "$" in sql:
+        _reject("PARAM_MISMATCH")
+    # Number positional placeholders in a private parse copy. AST traversal order
+    # differs from execution order (notably in WITH ... SELECT ... LIMIT).
+    tokens = sqlglot.Dialect.get_or_raise("duckdb").tokenize(sql)
+    slots = [t for t in tokens if t.token_type == TokenType.PLACEHOLDER]
+    if len(slots) != len(params):
+        _reject("PARAM_MISMATCH")
+    start = 0
+    parts = []
+    for number, token in enumerate(slots):
+        parts.extend([sql[start : token.start], f"${number + 1}"])
+        start = token.end + 1
+    statements = sqlglot.parse("".join(parts) + sql[start:], read="duckdb")
+    if len(statements) != 1 or not isinstance(statements[0], exp.Select):
+        _reject("NON_SELECT_STATEMENT")
+    return statements[0]
+
+
+def _bound(
+    node: exp.Expression | None, params: list[SqlParameter], source: str
+) -> object:
+    if isinstance(node, exp.Placeholder) and node.name.isdigit():
+        param = params[int(node.name) - 1]
+        if param.source == source:
+            return param.value
+    return None
+
+
+def _and_terms(node: exp.Expression | None) -> list[exp.Expression]:
+    if isinstance(node, exp.And):
+        return _and_terms(node.this) + _and_terms(node.expression)
+    if isinstance(node, exp.Paren):
+        return _and_terms(node.this)
+    return [] if node is None else [node]
+
+
+def _is_column(node: exp.Expression, table_alias: str, name: str) -> bool:
+    return (
+        isinstance(node, exp.Column)
+        and node.name == name
+        and node.table in ("", table_alias)
+    )
+
+
+def _date_value(
+    node: exp.Expression, params: list[SqlParameter], mode: GateMode
+) -> date | None:
+    value = _bound(node, params, "period")
+    if type(value) is date:
+        return value
+    if mode == GateMode.RAW_SQL:
+        if type(node) is exp.Cast and node.to.this == exp.DType.DATE:
+            node = node.this
+        if (
+            isinstance(node, exp.Literal)
+            and node.is_string
+            and re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", node.this)
+        ):
+            try:
+                return date.fromisoformat(node.this)
+            except ValueError:
+                pass
+    return None
+
+
+def _integer(
+    node: exp.Expression, params: list[SqlParameter], source: str, mode: GateMode
+) -> int | None:
+    if mode == GateMode.RAW_SQL and isinstance(node, exp.Literal) and node.is_int:
+        return int(node.this)
+    value = _bound(node, params, source)
+    return value if type(value) is int else None
+
+
+def _check_population(
+    select: exp.Select,
+    alias: str,
+    table: str,
+    catalog: SemanticCatalog,
+    params: list[SqlParameter],
+    mode: GateMode,
+) -> None:
+    definition = catalog.raw["tables"][table]
+    date_column = definition["date_column"]
+    policy = catalog.raw["policies"]
+    where = select.args.get("where")
+    start = end = None
+    for term in _and_terms(where.this if where else None):
+        if not _is_column(term.this, alias, date_column):
+            continue
+        if isinstance(term, exp.Between) and mode == GateMode.RAW_SQL:
+            start = _date_value(term.args["low"], params, mode)
+            last = _date_value(term.args["high"], params, mode)
+            end = last + timedelta(days=1) if last and last < date.max else None
+        elif isinstance(term, (exp.GTE, exp.LT, exp.LTE, exp.EQ)):
+            bound = _date_value(term.expression, params, mode)
+            if isinstance(term, exp.GTE):
+                start = bound
+            elif isinstance(term, exp.LT):
+                end = bound
+            elif mode == GateMode.RAW_SQL:
+                end = bound + timedelta(days=1) if bound and bound < date.max else None
+                if isinstance(term, exp.EQ):
+                    start = bound
+    if not (
+        isinstance(start, date)
+        and isinstance(end, date)
+        and 0 < (end - start).days <= policy["max_lookback_days"]
+        and date.fromisoformat(policy["earliest_date"]) <= start
+        and end <= date.fromisoformat(policy["latest_date"]) + timedelta(days=1)
+    ):
+        _reject("MISSING_DATE_BOUND")
+    if select.args.get("group"):
+        having = select.args.get("having")
+        for condition in _and_terms(having.this if having else None):
+            strict = mode == GateMode.RAW_SQL and isinstance(condition, exp.GT)
+            if not (strict or isinstance(condition, exp.GTE)) or not isinstance(
+                condition.this, exp.Count
+            ):
+                continue
+            distinct = condition.this.this
+            threshold = _integer(condition.expression, params, "policy", mode)
+            if (
+                isinstance(distinct, exp.Distinct)
+                and len(distinct.expressions) == 1
+                and _is_column(
+                    distinct.expressions[0], alias, definition["user_id_column"]
+                )
+                and type(threshold) is int
+                and threshold + int(strict) >= policy["min_group_users"]
+            ):
+                return
+        _reject("MISSING_MIN_GROUP_HAVING")
+
+
+def _modified(node: exp.Expression, allowed: set[str]) -> bool:
+    """Whether a node sets any argument outside the compiler's vocabulary."""
+    return any(
+        value not in (None, False, [])
+        for key, value in node.args.items()
+        if key not in allowed
+    )
+
+
+_GROUP_ARGS = {"expressions"}
+_UNION_ARGS = {"this", "expression", "distinct"}
+
+
+def _check_shape(tree: exp.Select) -> None:
+    """Admit only the statement shapes the compiler and its controls emit.
+
+    The only WITH is the statement's own. The only set operation is a
+    plain UNION [ALL]. Modifiers such
+    as GROUP BY ALL, ROLLUP, TOTALS or UNION BY NAME carry their semantics in
+    flags rather than in AST nodes, so the node vocabulary alone misses them.
+    """
+    top = tree.args.get("with_")
+    if any(w is not top for w in tree.find_all(exp.With)):
+        _reject("NON_SELECT_STATEMENT")
+    for group in tree.find_all(exp.Group):
+        if _modified(group, _GROUP_ARGS) or not group.expressions:
+            _reject("NON_SELECT_STATEMENT")
+    for operation in tree.find_all(exp.SetOperation):
+        if type(operation) is not exp.Union or _modified(operation, _UNION_ARGS):
+            _reject("NON_SELECT_STATEMENT")
+
+
+def _check_joins(select: exp.Select, scope: Scope, catalog: SemanticCatalog) -> None:
+    for join in select.args.get("joins", []):
+        sources = scope.selected_sources
+        left = select.args["from_"].this.alias_or_name
+        right = join.this.alias_or_name
+        if (
+            len(sources) != 2
+            or left == right
+            or len(select.args["joins"]) != 1
+            or join.args.get("using")
+            or join.method
+            or join.kind == "CROSS"
+            or not join.args.get("on")
+        ):
+            _reject("UNSAFE_JOIN")
+        keys = []
+        for eq in _and_terms(join.args["on"]):
+            if (
+                not isinstance(eq, exp.EQ)
+                or not isinstance(eq.left, exp.Column)
+                or not isinstance(eq.right, exp.Column)
+            ):
+                _reject("UNSAFE_JOIN")
+            if {eq.left.table, eq.right.table} != {
+                left,
+                right,
+            }:
+                _reject("UNSAFE_JOIN")
+            pair = (eq.left.name, eq.right.name)
+            keys.append(pair if eq.left.table == left else pair[::-1])
+        lhs, rhs = sources[left][1], sources[right][1]
+        if isinstance(lhs, exp.Table) and isinstance(rhs, exp.Table):
+            if not any(
+                join.side == rule["join_type"]
+                and lhs.name == rule["left_table"]
+                and rhs.name == rule["right_table"]
+                and join.kind in ("", "OUTER")
+                and keys == [(rule["left_key"], rule["right_key"])]
+                for rule in catalog.raw["allowed_joins"]
+            ):
+                _reject("UNSAFE_JOIN")
+        elif isinstance(lhs, Scope) and isinstance(rhs, Scope):
+            if not (
+                (join.kind == "INNER" and not join.side)
+                or (join.side == "LEFT" and join.kind in ("", "OUTER"))
+            ):
+                _reject("UNSAFE_JOIN")
+        else:
+            _reject("UNSAFE_JOIN")
+
+
+def _check_scope(
+    scope: Scope,
+    catalog: SemanticCatalog,
+    params: list[SqlParameter],
+    mode: GateMode,
+    tables: set[str],
+) -> int:
+    select = scope.expression
+    if not isinstance(select, exp.Select):
+        return 0
+    # DuckDB identifiers are case-insensitive.
+    forbidden = {name.casefold() for name in catalog.raw["forbidden_output_columns"]}
+    if any(p.alias_or_name.casefold() in forbidden for p in select.expressions):
+        _reject("PII_COLUMN_EXPOSED")
+    # Identifiers may only be counted distinctly or used as allowlisted join keys
+    # (verified by _check_joins); predicates, groups and ordering would single out
+    # one user, transaction or merchant.
+    for column in scope.find_all(exp.Column):
+        counted = isinstance(column.parent, exp.Distinct) and isinstance(
+            column.parent.parent, exp.Count
+        )
+        join_key = isinstance(column.find_ancestor(exp.Join, exp.Select), exp.Join)
+        if column.name.casefold() in forbidden and not (counted or join_key):
+            _reject("PII_COLUMN_EXPOSED")
+
+    columns = {}
+    facts = {}
+    physical = False
+    for alias, (_, source) in scope.selected_sources.items():
+        if isinstance(source, Scope):
+            if not isinstance(source.expression, exp.Query):
+                _reject("UNAPPROVED_RELATION")
+            columns[alias] = {c.casefold() for c in source.expression.named_selects}
+        elif (
+            isinstance(source, exp.Table)
+            and isinstance(source.this, exp.Identifier)
+            and not source.db
+            and not source.catalog
+            and source.name in catalog.raw["tables"]
+        ):
+            config = catalog.raw["tables"][source.name]
+            tables.add(source.name)
+            physical = True
+            columns[alias] = set(config["allowed_columns"])
+            if config["role"] == "fact":
+                facts[alias] = source.name
+        else:
+            _reject("UNAPPROVED_RELATION")
+    _check_joins(select, scope, catalog)
+    for column in scope.find_all(exp.Column):
+        matches = [
+            alias
+            for alias, names in columns.items()
+            if column.table in ("", alias)
+            and (
+                column.name.casefold()
+                if isinstance(scope.selected_sources[alias][1], Scope)
+                else column.name
+            )
+            in names
+        ]
+        if (
+            not matches
+            and not column.table
+            and column.find_ancestor(exp.Group, exp.Order)
+            and column.name.casefold()
+            in {p.alias.casefold() for p in select.expressions}
+        ):
+            continue
+        if len(matches) != 1 or column.db or column.catalog:
+            _reject("UNAPPROVED_COLUMN")
+    if select.args.get("group") and physical and not facts:
+        _reject("MISSING_MIN_GROUP_HAVING")
+    for alias, table in facts.items():
+        _check_population(select, alias, table, catalog, params, mode)
+    # Every physical scan, including a standalone dimension, returns aggregates only.
+    if physical and not any(p.find(exp.AggFunc) for p in select.expressions):
+        _reject("MISSING_MIN_GROUP_HAVING")
+
+    return int(physical and bool(select.args.get("joins")))
+
+
+def parse_query(
+    query: CompiledQuery, catalog: SemanticCatalog, mode: GateMode
+) -> tuple[exp.Select, set[str], int, int]:
+    """Reject unsupported SQL before opening a connection or executing a control."""
+    types = {
+        "date": date,
+        "integer": int,
+        "string": str,
+        "boolean": bool,
+        "decimal": Decimal,
+    }
+    params = query.params
+    if any(
+        not isinstance(p, SqlParameter)
+        or type(p.value) is not types.get(p.kind)
+        or p.source not in {"period", "filter", "policy", "limit"}
+        for p in params
+    ):
+        _reject("PARAM_MISMATCH")
+    try:
+        tree = _parse(query.sql_template, params)
+        # Recursive CTEs are unbounded by construction; LIMIT does not cap work.
+        if any(w.args.get("recursive") for w in tree.find_all(exp.With)):
+            _reject("NON_SELECT_STATEMENT")
+        _check_shape(tree)
+        if tree.find(exp.Star):
+            _reject("WILDCARD_FORBIDDEN")
+        # Validate relations before functions so table-valued readers produce
+        # the same policy verdict as other unapproved data sources.
+        if any(alias.args.get("columns") for alias in tree.find_all(exp.TableAlias)):
+            _reject("UNAPPROVED_COLUMN")
+        ctes = [cte.alias.casefold() for cte in tree.ctes]
+        if len(ctes) > catalog.raw["policies"]["max_ctes"]:
+            _reject("QUERY_TOO_COMPLEX")
+        if (
+            len(set(ctes)) != len(ctes)
+            or "<root>" in ctes
+            or set(ctes).intersection(catalog.raw["tables"])
+        ):
+            _reject("UNAPPROVED_RELATION")
+        tables: set[str] = set()
+        physical_joins = sum(
+            _check_scope(scope, catalog, params, mode, tables)
+            for scope in traverse_scope(tree)
+        )
+        nodes = _RAW_SQL_NODES if mode == GateMode.RAW_SQL else _COMPILED_NODES
+        for limit in tree.find_all(exp.Limit):
+            cap = _integer(limit.expression, params, "limit", mode)
+            if (
+                type(cap) is not int
+                or not 0 < cap <= catalog.raw["policies"]["max_result_rows"]
+            ):
+                _reject("LIMIT_VIOLATION")
+        if not tree.args.get("limit"):
+            _reject("LIMIT_VIOLATION")
+        if any(node.key not in nodes for node in tree.walk()):
+            _reject("NON_SELECT_STATEMENT")
+        outer_cap = _integer(tree.args["limit"].expression, params, "limit", mode)
+        assert outer_cap is not None
+        return tree, tables, physical_joins, outer_cap
+    except AnalysisError:
+        raise
+    except (SqlglotError, RecursionError, KeyError, IndexError, ValueError):
+        _reject("NON_SELECT_STATEMENT")

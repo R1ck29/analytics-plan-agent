@@ -8,7 +8,9 @@ from typing import Literal
 from pydantic import Field
 
 from ..sql.gate_models import GateRejection
-from .parameters import SqlParameter as SqlParameter, StrictModel as StrictModel
+from .parameters import SqlParameter, StrictModel
+
+__all__ = ["SqlParameter", "StrictModel"]
 
 
 class PlanStatus(StrEnum):
