@@ -7,6 +7,7 @@ from ..semantic.catalog import SemanticCatalog
 from .fingerprint import fingerprint
 from .gate_l1 import parse_query
 from .gate_l2 import analyze_grains
+from .gate_l3 import check_query_runtime
 from .gate_models import GateLayer, GateMode, RawSqlDraft, StaticGateReport, reject
 
 
@@ -61,3 +62,11 @@ def build_raw_query(draft: RawSqlDraft, catalog: SemanticCatalog) -> CompiledQue
             "estimated_max_rows": report.estimated_max_rows,
         }
     )
+
+
+__all__ = [
+    "build_raw_query",
+    "check_query",
+    "check_query_runtime",
+    "check_query_static",
+]

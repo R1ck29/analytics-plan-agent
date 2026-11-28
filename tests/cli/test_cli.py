@@ -1,6 +1,8 @@
 import json
+import shutil
 from pathlib import Path
 
+import duckdb
 import pytest
 from typer.testing import CliRunner
 
@@ -104,7 +106,12 @@ def test_cli_errors_are_actionable() -> None:
 def test_init_and_doctor(tmp_path: Path) -> None:
     db = tmp_path / "demo.duckdb"
     invoke("init-db", "--out", str(db))
-    assert "SHA-256" in invoke("doctor", "--db", str(db))
+    assert "Validated 5 SQL exemplars" in invoke("doctor", "--db", str(db))
+    retyped = tmp_path / "retyped.duckdb"
+    shutil.copy(db, retyped)
+    with duckdb.connect(str(retyped)) as conn:
+        conn.execute("ALTER TABLE fact_sessions ALTER converted TYPE VARCHAR")
+    assert "SCHEMA_MISMATCH" in invoke("doctor", "--db", str(retyped), code=1)
     assert invoke("doctor", "--db", str(tmp_path / "missing.duckdb"), code=1)
     assert "CATALOG_INVALID" in invoke(
         "doctor", "--config", str(tmp_path / "missing.yaml"), code=1

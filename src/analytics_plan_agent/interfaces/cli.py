@@ -14,6 +14,7 @@ from ..domain.errors import AnalysisError
 from ..domain.models import AnalysisArtifact
 from ..orchestration.workflow import Workflow
 from ..semantic.catalog import SemanticCatalog
+from ..sql.exemplars import ExemplarStore
 from ..synthetic import generate_database
 from .evaluation import evaluate
 from .reports import terminal, write_report
@@ -223,16 +224,26 @@ def doctor(db: DB = None, config: Path | None = None) -> None:
         with duckdb.connect(
             str(db or Settings().db),
             read_only=True,
-            config={"enable_external_access": "false"},
+            config={
+                "enable_external_access": "false",
+                "memory_limit": f"{catalog.raw['policies']['runtime_memory_limit_mb']}MB",
+                "threads": "1",
+            },
         ) as conn:
-            columns = conn.sql(
-                "SELECT table_name, column_name FROM information_schema.columns WHERE table_schema='main'"
+            conn.begin()
+            columns = conn.execute(
+                "SELECT table_name, column_name, data_type FROM information_schema.columns "
+                "WHERE table_schema='main'"
             ).fetchall()
             for table, rule in catalog.raw["tables"].items():
-                if {c for t, c in columns if t == table} != set(
-                    rule["allowed_columns"]
-                ):
+                expected = {
+                    name: catalog.column_type(table, name).raw
+                    for name in rule["allowed_columns"]
+                }
+                if {c: typ for t, c, typ in columns if t == table} != expected:
                     raise AnalysisError("SCHEMA_MISMATCH")
+            examples = ExemplarStore.load(resource("configs/exemplars"), catalog, conn)
         typer.echo(
-            f"Schema OK. Catalog {catalog.version} SHA-256 {catalog.fingerprint}"
+            f"Schema OK. Catalog {catalog.version} SHA-256 {catalog.fingerprint}. "
+            f"Validated {len(examples.exemplars)} SQL exemplars."
         )
