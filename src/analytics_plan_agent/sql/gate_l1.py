@@ -388,6 +388,17 @@ def _check_scope(
     forbidden = {name.casefold() for name in catalog.raw["forbidden_output_columns"]}
     if any(p.alias_or_name.casefold() in forbidden for p in select.expressions):
         _reject("PII_COLUMN_EXPOSED")
+    # Stated names must be distinct even when this SELECT never feeds a join.
+    # L3 checks the remaining, engine-generated output names after binding.
+    stated = [
+        p.output_name.casefold()
+        for p in select.expressions
+        if isinstance(p, (exp.Alias, exp.Column))
+    ]
+    if len(set(stated)) != len(stated):
+        reject(
+            "UNSAFE_JOIN", layer=GateLayer.L1_SYNTAX, sub_reason="DUPLICATE_CTE_ALIAS"
+        )
     # Identifiers may only be counted distinctly or used as allowlisted join keys
     # (verified by _check_joins); predicates, groups and ordering would single out
     # one user, transaction or merchant.
@@ -462,6 +473,20 @@ def _check_scope(
     return int(physical and bool(select.args.get("joins")))
 
 
+def cte_definitions(tree: exp.Select, catalog: SemanticCatalog) -> dict[str, exp.CTE]:
+    """Index CTEs in declaration order without shadowing another relation or root."""
+    ctes = tree.ctes
+    if len(ctes) > catalog.raw["policies"]["max_ctes"]:
+        _reject("QUERY_TOO_COMPLEX")
+    definitions = {}
+    for cte in ctes:
+        name = cte.alias.casefold()
+        if name in definitions or name == "<root>" or name in catalog.raw["tables"]:
+            _reject("UNAPPROVED_RELATION")
+        definitions[name] = cte
+    return definitions
+
+
 def parse_query(
     query: CompiledQuery, catalog: SemanticCatalog, mode: GateMode
 ) -> tuple[exp.Select, set[str], int, int]:
@@ -493,15 +518,7 @@ def parse_query(
         # the same policy verdict as other unapproved data sources.
         if any(alias.args.get("columns") for alias in tree.find_all(exp.TableAlias)):
             _reject("UNAPPROVED_COLUMN")
-        ctes = [cte.alias.casefold() for cte in tree.ctes]
-        if len(ctes) > catalog.raw["policies"]["max_ctes"]:
-            _reject("QUERY_TOO_COMPLEX")
-        if (
-            len(set(ctes)) != len(ctes)
-            or "<root>" in ctes
-            or set(ctes).intersection(catalog.raw["tables"])
-        ):
-            _reject("UNAPPROVED_RELATION")
+        cte_definitions(tree, catalog)
         tables: set[str] = set()
         physical_joins = sum(
             _check_scope(scope, catalog, params, mode, tables)
