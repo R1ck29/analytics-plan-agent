@@ -70,6 +70,10 @@ def _parse(sql: str, params: list[SqlParameter]) -> exp.Select:
         _reject("MULTI_STATEMENT")
     if any(marker in sql for marker in ("--", "/*", "#")):
         _reject("SQL_COMMENT_FORBIDDEN")
+    # DuckDB reads the template as a C string and silently drops text after NUL,
+    # while sqlglot parses past it, so the two would check different statements.
+    if "\x00" in sql:
+        _reject("SQL_COMMENT_FORBIDDEN")
     if "$" in sql:
         _reject("PARAM_MISMATCH")
     # Number positional placeholders in a private parse copy. AST traversal order
@@ -164,8 +168,27 @@ def _check_population(
 
 
 def _grain(source: Scope) -> set[str] | None:
-    """Recover grouping keys from the independent fact aggregations in a CTE."""
+    """Recover the unique keys of a CTE built from independent fact aggregations.
+
+    Aggregations are unique on their GROUP BY positions plus ``period_label``.
+    An unaggregated projection of such CTEs keeps that grain only when every
+    upstream relation shares it and each key is passed through unchanged.
+    """
     query = source.expression
+    if isinstance(query, exp.Select) and not query.find(exp.AggFunc):
+        upstream = [s for _, s in source.selected_sources.values()]
+        if query.args.get("group") or not all(isinstance(s, Scope) for s in upstream):
+            return None
+        grains = [_grain(s) for s in upstream if isinstance(s, Scope)]
+        passed = {
+            p.alias_or_name
+            for p in query.expressions
+            if isinstance(p.unalias(), exp.Column)
+            and p.unalias().name == p.alias_or_name
+        }
+        if not grains or grains[0] is None or any(g != grains[0] for g in grains):
+            return None
+        return grains[0] if grains[0] <= passed else None
     branches = list(query.flatten()) if isinstance(query, exp.Union) else [query]
     grains = []
     labels = set()
@@ -232,13 +255,25 @@ def _check_joins(select: exp.Select, scope: Scope, catalog: SemanticCatalog) -> 
             ):
                 _reject("UNSAFE_JOIN")
         elif isinstance(lhs, Scope) and isinstance(rhs, Scope):
-            if join.side == "FULL" and keys == _grain(lhs) == _grain(rhs):
+            # Fact aggregates combine only on their complete, shared grain, and
+            # only where both sides survived small-group suppression.
+            if (
+                join.kind == "INNER"
+                and not join.side
+                and keys == _grain(lhs) == _grain(rhs)
+            ):
                 continue
             # Current-period top keys are a limited projection of the very
             # same pre-aggregated measures on the left.
+            # They must cover the left side's complete non-period grain, so each
+            # left row matches at most one ranked key.
             ranked = rhs.expression
+            grain = _grain(lhs)
             if (
                 join.kind == "INNER"
+                and not join.side
+                and grain is not None
+                and keys == grain - {"period_label"}
                 and isinstance(ranked, exp.Select)
                 and set(ranked.named_selects) == keys
                 and all(isinstance(p, exp.Column) for p in ranked.expressions)
@@ -260,16 +295,24 @@ def _check_scope(
     select = scope.expression
     if not isinstance(select, exp.Select):
         return
-    forbidden = catalog.raw["forbidden_output_columns"]
-    for project in select.expressions:
-        if project.alias_or_name in forbidden or any(
-            c.name in forbidden and not c.find_ancestor(exp.Count)
-            for c in project.find_all(exp.Column)
-        ):
+    # DuckDB identifiers are case-insensitive.
+    forbidden = {name.casefold() for name in catalog.raw["forbidden_output_columns"]}
+    if any(p.alias_or_name.casefold() in forbidden for p in select.expressions):
+        _reject("PII_COLUMN_EXPOSED")
+    # Identifiers may only be counted distinctly or used as allowlisted join keys
+    # (verified by _check_joins); predicates, groups and ordering would single out
+    # one user, transaction or merchant.
+    for column in scope.columns:
+        counted = isinstance(column.parent, exp.Distinct) and isinstance(
+            column.parent.parent, exp.Count
+        )
+        join_key = isinstance(column.find_ancestor(exp.Join, exp.Select), exp.Join)
+        if column.name.casefold() in forbidden and not (counted or join_key):
             _reject("PII_COLUMN_EXPOSED")
 
     columns = {}
     facts = {}
+    physical = False
     for alias, (_, source) in scope.selected_sources.items():
         if isinstance(source, Scope):
             if not isinstance(source.expression, exp.Query):
@@ -283,6 +326,7 @@ def _check_scope(
             and source.name in catalog.raw["tables"]
         ):
             config = catalog.raw["tables"][source.name]
+            physical = True
             columns[alias] = set(config["allowed_columns"])
             if config["role"] == "fact":
                 facts[alias] = source.name
@@ -301,8 +345,9 @@ def _check_scope(
         _reject("MISSING_MIN_GROUP_HAVING")
     for alias, table in facts.items():
         _check_population(select, alias, table, catalog, params)
-        if not any(p.find(exp.AggFunc) for p in select.expressions):
-            _reject("MISSING_MIN_GROUP_HAVING")
+    # Every physical scan, including a standalone dimension, returns aggregates only.
+    if physical and not any(p.find(exp.AggFunc) for p in select.expressions):
+        _reject("MISSING_MIN_GROUP_HAVING")
 
 
 def check_query(query: CompiledQuery, catalog: SemanticCatalog) -> None:
@@ -324,6 +369,9 @@ def check_query(query: CompiledQuery, catalog: SemanticCatalog) -> None:
         _reject("PARAM_MISMATCH")
     try:
         tree = _parse(query.sql_template, params)
+        # Recursive CTEs are unbounded by construction; LIMIT does not cap work.
+        if any(w.args.get("recursive") for w in tree.find_all(exp.With)):
+            _reject("NON_SELECT_STATEMENT")
         if tree.find(exp.Star):
             _reject("WILDCARD_FORBIDDEN")
         # Validate relations before functions so table-valued readers produce

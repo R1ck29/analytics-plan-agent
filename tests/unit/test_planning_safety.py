@@ -52,6 +52,10 @@ def base_plan() -> dict[str, Any]:
         ("0" * 13, "PII_DETECTED"),
         ("0" * 19, "PII_DETECTED"),
         ("0000 0000-0000 0000", "PII_DETECTED"),
+        ("4111 1111 1111 1111", "PII_DETECTED"),
+        ("4111-1111-1111-1111", "PII_DETECTED"),
+        ("from 2026-04-01 4111 1111 1111 1111", "PII_DETECTED"),
+        ("2026-04-01 4111111111111", "PII_DETECTED"),
         ("n@example.invalid", "PII_DETECTED"),
         ("000-00-0000", "PII_DETECTED"),
         ("show TXN_0000", "PII_DETECTED"),
@@ -74,6 +78,18 @@ def test_s01_to_s05_preflight(question: str, code: str) -> None:
         preflight(question)
     assert exc.value.code == code
     assert question not in exc.value.details
+
+
+@pytest.mark.parametrize(
+    "question",
+    [
+        "Show sessions 2026-04-01 2026-05-01",
+        "Compare 2026-04-01 2026-05-01 with 2025-04-01 2025-05-01",
+        "GMV 2024-02-29 2024-03-01",
+    ],
+)
+def test_s01_adjacent_iso_dates_are_not_card_numbers(question: str) -> None:
+    assert preflight(question) == question
 
 
 def test_preflight_normalizes_width_and_whitespace() -> None:

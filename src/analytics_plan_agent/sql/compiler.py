@@ -164,14 +164,19 @@ def build_query(
 
 
 def _joined(facts: dict[str, list[str]], grain: list[str]) -> str:
-    keys = [f"COALESCE(t.{d}, s.{d}) AS {d}" for d in grain]
+    """Keep a grain key only when it survives suppression in every fact.
+
+    Each fact CTE drops groups below ``min_group_users`` independently, so an
+    outer join would turn a suppressed side into fabricated zeros.
+    """
+    keys = [f"t.{d} AS {d}" for d in grain]
     values = [
-        f"COALESCE({alias}.{metric}, 0) AS {metric}"
+        f"{alias}.{metric} AS {metric}"
         for table, alias in [(TXN, "t"), (SESS, "s")]
         for metric in facts[table]
     ]
     on = " AND ".join(f"t.{d} = s.{d}" for d in grain)
-    return f"SELECT {csv(keys + values)} FROM txn_agg AS t FULL OUTER JOIN sess_agg AS s ON {on}"
+    return f"SELECT {csv(keys + values)} FROM txn_agg AS t INNER JOIN sess_agg AS s ON {on}"
 
 
 def compile_query(plan: AnalysisPlan, catalog: SemanticCatalog) -> CompiledQuery:

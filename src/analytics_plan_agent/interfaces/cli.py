@@ -130,7 +130,7 @@ def ask(
             else:
                 a = flow.cancel(a.run_id)
         if report:
-            write_report(a, flow.catalog, report.suffix.lstrip("."), report)
+            write_report(a, flow.catalog, report.suffix.lstrip(".").lower(), report)
         finish(a, flow, as_json, report)
 
 

@@ -132,3 +132,30 @@ def test_golden_scorecard_and_failed_gate(tmp_path: Path) -> None:
         '{"columns":[],"rows":[],"comparisons":[]}', encoding="utf-8"
     )
     assert "snapshot" in invoke("eval", "--cases", str(cases), code=1)
+
+
+@pytest.mark.parametrize("name", ["out.MD", "out.Html", "out.JSON"])
+def test_ask_report_extension_is_case_insensitive(tmp_path: Path, name: str) -> None:
+    path = tmp_path / name
+    invoke(
+        "ask",
+        "--question",
+        "Show gross volume for Q2 2026.",
+        "--auto-approve",
+        "--report",
+        str(path),
+    )
+    assert "gross_volume" in path.read_text(encoding="utf-8")
+
+
+def test_ask_report_unknown_extension_is_rejected(tmp_path: Path) -> None:
+    output = invoke(
+        "ask",
+        "--question",
+        "Show gross volume for Q2 2026.",
+        "--auto-approve",
+        "--report",
+        str(tmp_path / "out.txt"),
+        code=1,
+    )
+    assert "INVALID_REPORT_FORMAT" in output

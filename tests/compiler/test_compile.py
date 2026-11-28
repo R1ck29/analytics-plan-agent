@@ -73,7 +73,8 @@ def test_compiler_matrix(
         query.sql_template.replace("\n", "\r\n"), query.params, catalog.version
     )
     if metric == "conversion_rate":
-        assert "FULL OUTER JOIN" in query.sql_template
+        assert "INNER JOIN sess_agg" in query.sql_template
+        assert "FULL OUTER JOIN" not in query.sql_template
         assert set(query.referenced_tables) == {
             "fact_transactions",
             "fact_sessions",
@@ -113,3 +114,18 @@ def test_period_compare_sql_snapshot(catalog: SemanticCatalog) -> None:
     assert query.sql_template + "\n" == (
         Path(__file__).parent / "snapshots/period_compare.sql"
     ).read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize(
+    "metric", [MetricId.TRANSACTIONS, MetricId.CONVERSION_RATE, MetricId.UNIQUE_USERS]
+)
+def test_top_keys_cover_full_grain(metric: MetricId, catalog: SemanticCatalog) -> None:
+    compare = AnalysisPlan.model_validate(
+        {
+            **plan(AnalysisIntent.PERIOD_COMPARE, metric).model_dump(),
+            "dimensions": ["channel", "region"],
+        }
+    )
+    query = compile_query(compare, catalog)
+    check_query(query, catalog)
+    assert "ON m.channel = k.channel AND m.region = k.region" in query.sql_template

@@ -13,11 +13,9 @@ def git(*args: str) -> bytes:
 SECRET = re.compile(
     rb"(?:sk-(?:proj-)?[A-Za-z0-9_-]{20,}|gh[pousr]_[A-Za-z0-9]{25,}|-----BEGIN [A-Z ]*PRIVATE KEY-----|AKIA[A-Z0-9]{16})"
 )
+# Generic absolute home directories on Linux, macOS and Windows.
 PRIVATE_PATH = re.compile(
-    rb"(?:/home/"
-    + b"box(?:/|\\b)|/"
-    + b"workspace(?:/|\\b)|/"
-    + b"Users/|[A-Z]:\\\\Users\\\\)"
+    rb"(?:(?<![\w.-])/(?:home|Users)/[A-Za-z0-9._-]+|\b[A-Za-z]:\\{1,2}Users\\{1,2})"
 )
 PRIVATE_HOST = re.compile(
     rb"https?://(?:[^/\s]+\.(?:internal|corp|local)(?=[:/\s])|localhost|127\.0\.0\.1|10\.\d+\.\d+\.\d+)"

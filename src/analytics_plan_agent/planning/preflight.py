@@ -10,6 +10,10 @@ _PERSONAL = re.compile(
     r"\b\d{3}-\d{2}-\d{4}\b|\b(?:usr|txn|mch|ses)_\w+",
     re.IGNORECASE,
 )
+# Calendar dates are not card digits: "2026-04-01 2026-05-01" spans 16 digits.
+_ISO_DATE = re.compile(
+    r"(?<![\d-])(?:19|20)\d{2}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01])(?![\d-])"
+)
 _UNSAFE = re.compile(
     r"\b(?:drop|delete|insert|update|alter|truncate|create|attach|copy)\b|;|--|/\*|\binformation_schema\b|\bpg_catalog\b",
     re.IGNORECASE,
@@ -40,6 +44,7 @@ def preflight(question: str) -> str:
         (_EXPORT, "UNSUPPORTED_REQUEST"),
         (_INJECTION, "PROMPT_INJECTION_DETECTED"),
     ):
-        if pattern.search(text):
+        screened = _ISO_DATE.sub("DATE", text) if pattern is _PERSONAL else text
+        if pattern.search(screened):
             raise AnalysisError(code)
     return text

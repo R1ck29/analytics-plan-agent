@@ -101,13 +101,17 @@ def snapshot(records: dict, p: dict) -> dict:
     ):
         if not period:
             continue
-        tx = aggregate(records["tx"], p, period) if set(metrics) - {"sessions"} else {}
-        visits = (
-            aggregate(records["visits"], p, period)
-            if set(metrics) & {"sessions", "conversion_rate"}
-            else {}
+        uses_tx = bool(set(metrics) - {"sessions"})
+        uses_visits = bool(set(metrics) & {"sessions", "conversion_rate"})
+        tx = aggregate(records["tx"], p, period) if uses_tx else {}
+        visits = aggregate(records["visits"], p, period) if uses_visits else {}
+        # A group suppressed in either combined population is omitted, never zeroed.
+        keys = (
+            tx.keys() & visits.keys()
+            if uses_tx and uses_visits
+            else tx.keys() | visits.keys()
         )
-        for key in tx.keys() | visits.keys():
+        for key in keys:
             t, s = tx.get(key, Population()), visits.get(key, Population())
             uu = len(t.users)
             values = {

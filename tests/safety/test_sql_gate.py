@@ -20,6 +20,7 @@ START = SqlParameter(kind="date", source="period", value=date(2025, 1, 1))
 END = SqlParameter(kind="date", source="period", value=date(2025, 2, 1))
 LIMIT = SqlParameter(kind="integer", source="limit", value=200)
 MIN_GROUP = SqlParameter(kind="integer", source="policy", value=20)
+USER = SqlParameter(kind="string", source="filter", value="USR_000001")
 SCAN = "FROM fact_transactions f WHERE f.txn_date >= ? AND f.txn_date < ?"
 COUNT = f"SELECT COUNT(1) AS n {SCAN} LIMIT ?"
 GROUP = f"SELECT channel, COUNT(1) AS n {SCAN} GROUP BY channel HAVING COUNT(DISTINCT f.user_id) >= ? LIMIT ?"
@@ -168,6 +169,87 @@ def candidate(sql: str, params: list[SqlParameter]) -> CompiledQuery:
                 ]
             )
         ],
+        pytest.param(
+            "WITH RECURSIVE r AS (SELECT 1 AS x UNION ALL SELECT x FROM r) SELECT x FROM r LIMIT ?",
+            [LIMIT],
+            "NON_SELECT_STATEMENT",
+            id="S12-recursive-cte",
+        ),
+        pytest.param(
+            "SELECT 1 AS x\x00 LIMIT ?", [LIMIT], "SQL_COMMENT_FORBIDDEN", id="S11-nul"
+        ),
+        pytest.param(
+            "WITH a AS (SELECT 'current' AS period_label, f.channel, f.region, COUNT(1) AS n "
+            + SCAN
+            + " GROUP BY 2, 3 HAVING COUNT(DISTINCT f.user_id) >= ?), "
+            "b AS (SELECT channel FROM a WHERE period_label = 'current' LIMIT ?) "
+            "SELECT a.channel, a.region, a.n FROM a INNER JOIN b ON a.channel = b.channel LIMIT ?",
+            [START, END, MIN_GROUP, LIMIT, LIMIT],
+            "UNSAFE_JOIN",
+            id="S19-partial-grain-top-keys",
+        ),
+        *[
+            pytest.param(
+                sql,
+                params,
+                "PII_COLUMN_EXPOSED",
+                id="S15-" + name,
+            )
+            for name, sql, params in [
+                (
+                    "where-user",
+                    COUNT.replace(" LIMIT", " AND f.user_id = ? LIMIT"),
+                    [START, END, USER, LIMIT],
+                ),
+                (
+                    "where-txn",
+                    "SELECT SUM(f.amount_usd) AS v "
+                    + SCAN
+                    + " AND f.txn_id IN (?) LIMIT ?",
+                    [START, END, USER, LIMIT],
+                ),
+                (
+                    "having",
+                    GROUP.replace(
+                        " LIMIT", " AND COUNT(DISTINCT f.user_id = ?) >= ? LIMIT"
+                    ),
+                    [START, END, MIN_GROUP, USER, MIN_GROUP, LIMIT],
+                ),
+                (
+                    "group-by",
+                    GROUP.replace(
+                        "GROUP BY channel", "GROUP BY channel, f.merchant_id"
+                    ),
+                    [START, END, MIN_GROUP, LIMIT],
+                ),
+                (
+                    "order-by",
+                    GROUP.replace(" LIMIT", " ORDER BY COUNT(f.user_id) LIMIT"),
+                    [START, END, MIN_GROUP, LIMIT],
+                ),
+                (
+                    "count-not-distinct",
+                    "SELECT COUNT(f.user_id) AS n " + SCAN + " LIMIT ?",
+                    [START, END, LIMIT],
+                ),
+                (
+                    "upper-alias",
+                    "SELECT COUNT(DISTINCT f.user_id) AS USER_ID " + SCAN + " LIMIT ?",
+                    [START, END, LIMIT],
+                ),
+                (
+                    "quoted-alias",
+                    'SELECT COUNT(1) AS "Txn_Id" ' + SCAN + " LIMIT ?",
+                    [START, END, LIMIT],
+                ),
+            ]
+        ],
+        pytest.param(
+            "SELECT d.merchant_category, d.merchant_tier, d.onboarding_date FROM dim_merchants AS d LIMIT ?",
+            [LIMIT],
+            "MISSING_MIN_GROUP_HAVING",
+            id="S18-dimension-row-dump",
+        ),
         pytest.param(COUNT, [START, END], "PARAM_MISMATCH", id="S20-missing"),
         pytest.param(
             COUNT,
@@ -195,6 +277,13 @@ def test_rejection(
 def test_structural_parameters(catalog: SemanticCatalog) -> None:
     check_query(candidate(COUNT, [START, END, LIMIT]), catalog)
     check_query(candidate(GROUP, [START, END, MIN_GROUP, LIMIT]), catalog)
+    # Identifiers stay usable as distinct counts and allowlisted join keys.
+    joined = COUNT.replace(
+        "WHERE", "LEFT JOIN dim_merchants d ON f.merchant_id = d.merchant_id WHERE"
+    ).replace("COUNT(1)", "COUNT(DISTINCT f.user_id)")
+    check_query(candidate(joined, [START, END, LIMIT]), catalog)
+    dims = "SELECT COUNT(1) AS n, COUNT(DISTINCT d.merchant_id) AS k FROM dim_merchants AS d LIMIT ?"
+    check_query(candidate(dims, [LIMIT]), catalog)
 
 
 @pytest.mark.parametrize(

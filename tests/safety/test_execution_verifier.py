@@ -12,7 +12,11 @@ import pytest
 from analytics_plan_agent.analysis.verifier import verify
 from analytics_plan_agent.config import resource
 from analytics_plan_agent.domain.errors import AnalysisError
-from analytics_plan_agent.domain.models import AnalysisPlan, QueryResult
+from analytics_plan_agent.domain.models import (
+    AnalysisPlan,
+    QueryResult,
+    VerificationReport,
+)
 from analytics_plan_agent.execution.approval import consume, issue
 from analytics_plan_agent.execution.duckdb_executor import DuckDBExecutor
 from analytics_plan_agent.semantic.catalog import SemanticCatalog
@@ -300,3 +304,89 @@ def test_s25_null_category_and_suppression(
     assert {"NULL_DIMENSION_NORMALIZED", "SMALL_GROUP_SUPPRESSED"} <= {
         w.code for w in report.warnings
     }
+
+
+def verified_run(
+    db: Path, tmp_path: Path, catalog: SemanticCatalog, plan: AnalysisPlan
+) -> tuple[QueryResult, VerificationReport]:
+    query = compile_query(plan, catalog)
+    executor = DuckDBExecutor(db, catalog)
+    issue(tmp_path, "demo", query)
+    with executor.approved(tmp_path, "demo", query):
+        raw = executor.run(query)
+        return raw, executor.verify(plan, query, raw)
+
+
+@pytest.mark.parametrize(
+    "metrics",
+    [
+        ["sessions", "conversion_rate"],
+        ["transactions", "sessions", "conversion_rate"],
+        ["sessions", "unique_users", "conversion_rate"],
+    ],
+)
+def test_s25_multi_fact_suppression_never_fabricates_zero(
+    tmp_path: Path, small_db: Path, catalog: SemanticCatalog, metrics: list[str]
+) -> None:
+    # Cross-border category slices have >= 20 session users but < 20 approved
+    # transaction users; they must be omitted, not reported as 0 conversions.
+    plan = case_plan(
+        "en_mix", metrics=metrics, dimensions=["merchant_category", "region"]
+    )
+    raw, report = verified_run(small_db, tmp_path, catalog, plan)
+    assert [c.details for c in report.checks if not c.passed] == []
+    assert "SMALL_GROUP_SUPPRESSED" in {w.code for w in report.warnings}
+    assert ("dining", "cross_border") not in {
+        (r["merchant_category"], r["region"]) for r in raw.rows
+    }
+    bases = ("proof_transactions", "transactions", "conversion_rate")
+    assert all(Decimal(str(r[b])) > 0 for r in raw.rows for b in bases if b in r)
+    assert all(
+        Decimal(str(r["unique_users"])) >= 20 for r in raw.rows if "unique_users" in r
+    )
+
+
+def test_s25_key_absent_from_one_fact_is_reported_suppressed(
+    tmp_path: Path, small_db: Path, catalog: SemanticCatalog
+) -> None:
+    path = tmp_path / "no_dining_txns.duckdb"
+    path.write_bytes(small_db.read_bytes())
+    with duckdb.connect(str(path)) as conn:
+        conn.execute(
+            "DELETE FROM fact_transactions WHERE merchant_id IN "
+            "(SELECT merchant_id FROM dim_merchants WHERE merchant_category = 'dining')"
+        )
+    # Neither fact CTE drops a group here; only the combining join omits dining.
+    plan = case_plan(
+        "en_mix",
+        dimensions=["merchant_category"],
+        filters=[
+            {
+                "dimension": "merchant_category",
+                "operator": "in",
+                "values": ["dining", "grocery"],
+            }
+        ],
+    )
+    raw, report = verified_run(path, tmp_path, catalog, plan)
+    assert [c.details for c in report.checks if not c.passed] == []
+    assert "SMALL_GROUP_SUPPRESSED" in {w.code for w in report.warnings}
+    assert "dining" not in {r["merchant_category"] for r in raw.rows}
+
+
+def test_s25_direct_verify_applies_sql_gate(catalog: SemanticCatalog) -> None:
+    plan = case_plan("en_summary", metrics=["transactions"])
+    query = compile_query(plan, catalog)
+    unsafe = query.model_copy(
+        update={"sql_template": query.sql_template.replace("SELECT", "SELECT *, ", 1)}
+    )
+    raw = QueryResult(
+        columns=query.output_columns, rows=[{"transactions": 1}], row_count=1
+    )
+    runner = Mock()
+    report = verify(plan, unsafe, raw, catalog, runner)
+    assert not report.passed
+    assert [(c.name, c.details) for c in report.checks] == [
+        ("SQL Safety Gate", "SQL_SAFETY_REJECTED")
+    ]
+    runner.assert_not_called()

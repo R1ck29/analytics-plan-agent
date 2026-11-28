@@ -31,6 +31,7 @@ from ..sql.compiler import (
     compile_query,
     periods,
 )
+from ..sql.safety import check_query
 
 type Runner = Callable[[CompiledQuery], QueryResult]
 
@@ -137,6 +138,8 @@ def _cardinalities(
     if plan.dimensions or len(facts) == 2:
         ast = sqlglot.parse_one(query.sql_template, read="duckdb", into=exp.Select)
         offset = 0
+        fact_rows: list[int] = []
+        chain_tables: set[str] = set()
         for cte in ast.ctes:
             if cte.alias not in {"txn_agg", "sess_agg", "grouped"}:
                 continue
@@ -158,6 +161,8 @@ def _cardinalities(
                 f"({grain_sql})",
             )
             ratios.append(rows / max(grains, 1) if rows else 1.0)
+            fact_rows.append(rows)
+            chain_tables |= physical
             if plan.dimensions:
                 unfiltered = sum(
                     controls.raw_groups(
@@ -170,6 +175,24 @@ def _cardinalities(
                         "SMALL_GROUP_SUPPRESSED",
                         "Groups below the distinct-user threshold were omitted.",
                     )
+        if len(facts) == 2 and plan.dimensions:
+            # A key that survives in one fact but not the other is suppressed
+            # by the combining join; count the combined grain independently.
+            chain = ", ".join(
+                f"{cte.alias} AS ({cte.this.sql(dialect='duckdb')})"
+                for cte in ast.ctes
+                if cte.alias in {"txn_agg", "sess_agg", "grouped"}
+            )
+            combined = controls.counts(
+                f"WITH {chain} SELECT {{projection}} FROM grouped",
+                Bindings(query.params[:offset].copy()),
+                chain_tables,
+            )[0]
+            if combined < max(fact_rows, default=0):
+                audit.warn(
+                    "SMALL_GROUP_SUPPRESSED",
+                    "Groups below the distinct-user threshold were omitted.",
+                )
     audit.fanout = max(ratios, key=lambda r: abs(r - 1)) if ratios else None
     audit.check(
         "JOIN Fan-Out Check", all(r == 1 for r in ratios), "JOIN_FANOUT_DETECTED"
@@ -289,6 +312,11 @@ def verify(
 ) -> VerificationReport:
     """Fail closed on malformed rows. The runner applies the AST gate to each control."""
     audit = Audit()
+    try:
+        check_query(query, catalog)
+    except AnalysisError as err:
+        audit.check("SQL Safety Gate", False, err.code)
+        return audit.report()
     audit.check("SQL Safety Gate", True, "")
     if (
         result.columns != query.output_columns
