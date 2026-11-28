@@ -9,7 +9,7 @@ import sqlglot
 from sqlglot import exp
 from sqlglot.errors import SqlglotError
 from sqlglot.optimizer.scope import Scope, traverse_scope
-from sqlglot.tokens import TokenType
+from sqlglot.tokens import Token, TokenType
 
 from ..domain.errors import AnalysisError
 from ..domain.models import CompiledQuery, SqlParameter
@@ -121,7 +121,40 @@ def _parse(sql: str, params: list[SqlParameter]) -> exp.Select:
     statements = sqlglot.parse("".join(parts) + sql[start:], read="duckdb")
     if len(statements) != 1 or not isinstance(statements[0], exp.Select):
         _reject("NON_SELECT_STATEMENT")
+    _check_trunc_units(tokens, statements[0])
     return statements[0]
+
+
+_TRUNC_CALLS = frozenset(["DATE_TRUNC", "DATETRUNC", "TIMESTAMP_TRUNC"])
+
+
+def _check_trunc_units(tokens: list[Token], tree: exp.Select) -> None:
+    """Prove every truncation unit SQLGlot reports as constant is a string literal.
+
+    SQLGlot maps a bare or quoted identifier unit (``DATE_TRUNC(month, d)``) to
+    the same Var it builds for ``'month'``, but DuckDB binds the identifier to a
+    column, so the AST alone cannot tell a fixed unit from a per-row one.
+    """
+    calls = literal = 0
+    for i, token in enumerate(tokens[:-2]):
+        if (
+            token.text.upper() in _TRUNC_CALLS
+            and tokens[i + 1].token_type == TokenType.L_PAREN
+        ):
+            calls += 1
+            literal += (
+                tokens[i + 2].token_type == TokenType.STRING
+                and i + 3 < len(tokens)
+                and tokens[i + 3].token_type == TokenType.COMMA
+            )
+    nodes = list(tree.find_all(exp.TimestampTrunc, exp.DateTrunc))
+    constant = sum(
+        isinstance(u := n.args.get("unit"), exp.Var)
+        or (isinstance(u, exp.Literal) and u.is_string)
+        for n in nodes
+    )
+    if calls != len(nodes) or literal != constant:
+        _reject("NON_SELECT_STATEMENT")
 
 
 def _bound(

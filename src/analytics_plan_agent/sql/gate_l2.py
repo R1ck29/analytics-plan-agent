@@ -158,7 +158,14 @@ def _group_key(
         expr = expr.this
     if isinstance(expr, (exp.TimestampTrunc, exp.DateTrunc)):
         col = _column_key(expr.this, sources, name)
-        unit = expr.args["unit"].name.lower()
+        # SQLGlot normalizes a quoted unit to Var or keeps a string Literal; any
+        # other node (a column, CASE, placeholder) is a per-row unit whose name is
+        # not the truncation DuckDB applies. L1 proves each Var came from a string.
+        node = expr.args.get("unit")
+        literal = isinstance(node, exp.Var) or (
+            isinstance(node, exp.Literal) and node.is_string
+        )
+        unit = node.name.lower() if literal and node is not None else ""
         if (
             col
             and col.col_type.raw in {"DATE", "TIMESTAMP"}
