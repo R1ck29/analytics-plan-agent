@@ -8,6 +8,7 @@ most as many rows as its left relation, i.e. each left row matches at most
 one row on the right. Known bypasses are pinned to their exact error codes.
 """
 
+import json
 from collections.abc import Callable, Iterator
 from datetime import date
 from decimal import Decimal
@@ -23,6 +24,7 @@ from analytics_plan_agent.domain.errors import AnalysisError
 from analytics_plan_agent.domain.models import AnalysisPlan, CompiledQuery, SqlParameter
 from analytics_plan_agent.semantic.catalog import SemanticCatalog
 from analytics_plan_agent.sql.compiler import compile_query
+from analytics_plan_agent.sql.gate_l3 import _plan_checks, check_query_runtime
 from analytics_plan_agent.sql.safety import check_query
 
 DB = Path("data/generated/ci_small.duckdb")
@@ -62,8 +64,60 @@ def _count(con: duckdb.DuckDBPyConnection, query: exp.Select) -> int:
     return int(row[0])
 
 
+def _keys(select: exp.Select, left: str) -> tuple[list[str], list[str]]:
+    lhs, rhs = [], []
+    on = select.args["joins"][0].args.get("on")
+    for term in on.find_all(exp.EQ) if on else []:
+        a, b = term.this, term.expression
+        if a.table != left:
+            a, b = b, a
+        lhs.append(a.name)
+        rhs.append(b.name)
+    return lhs, rhs
+
+
+def _inventory(
+    con: duckdb.DuckDBPyConnection,
+    relation: exp.Expression,
+    keys: list[str],
+    ctes: exp.With | None,
+) -> tuple[int, int]:
+    alias = relation.alias_or_name
+    distinct = ", ".join(["1", *(f'"{alias}"."{k}"' for k in keys)])
+    probe = exp.select("COUNT(1)").from_(relation.copy())
+    probe.set("with_", ctes.copy() if ctes else None)
+    distinct_probe = probe.copy()
+    distinct_probe.set(
+        "expressions", [sqlglot.parse_one(f"COUNT(DISTINCT ({distinct}))")]
+    )
+    return _count(con, probe), _count(con, distinct_probe)
+
+
+def _right_filters_left(select: exp.Select, ctes: exp.With | None) -> bool:
+    """LEFT JOIN, or the right side is a LIMITed key projection of the left."""
+    join = select.args["joins"][0]
+    if join.side == "LEFT":
+        return True
+    left = select.args["from_"].this.name
+    right = join.this.name
+    body = next(
+        (c.this for c in (ctes.expressions if ctes else []) if c.alias == right), None
+    )
+    return (
+        isinstance(body, exp.Select)
+        and bool(body.args.get("limit"))
+        and body.args["from_"].this.name == left
+        and not body.args.get("joins")
+    )
+
+
 def fan_out(con: duckdb.DuckDBPyConnection, query: CompiledQuery) -> list[str]:
-    """Return every CTE-to-CTE join whose result outnumbers its left relation."""
+    """Return every CTE-to-CTE join that can multiply rows of either input.
+
+    A right-filtering join (LEFT, or top keys of the left relation) may return
+    at most one row per left row and needs unique right keys. An equal-grain
+    INNER join must be unique on both sides and return at most min(left, right).
+    """
     tree = _inline(query)
     ctes = tree.args.get("with_")
     found = []
@@ -77,12 +131,26 @@ def fan_out(con: duckdb.DuckDBPyConnection, query: CompiledQuery) -> list[str]:
         for key in ("where", "group", "having", "order", "limit", "distinct"):
             joined.set(key, None)
         joined.set("expressions", [exp.Count(this=exp.Literal.number(1))])
-        left = exp.select("COUNT(1)").from_(select.args["from_"].this.copy())
-        for probe in (joined, left):
-            probe.set("with_", ctes.copy() if ctes else None)
-        n_joined, n_left = _count(con, joined), _count(con, left)
-        if n_joined > n_left:
-            found.append(f"{select.sql(dialect='duckdb')[:80]}: {n_joined}>{n_left}")
+        joined.set("with_", ctes.copy() if ctes else None)
+        left = select.args["from_"].this
+        right = select.args["joins"][0].this
+        lkeys, rkeys = _keys(select, left.alias_or_name)
+        n_joined = _count(con, joined)
+        n_left, d_left = _inventory(con, left, lkeys, ctes)
+        n_right, d_right = _inventory(con, right, rkeys, ctes)
+        if _right_filters_left(select, ctes):
+            bad = n_joined > n_left or n_right != d_right
+        else:
+            bad = (
+                n_joined > min(n_left, n_right)
+                or n_left != d_left
+                or n_right != d_right
+            )
+        if bad:
+            found.append(
+                f"{select.sql(dialect='duckdb')[:80]}: joined={n_joined} "
+                f"left={n_left}/{d_left} right={n_right}/{d_right}"
+            )
     return found
 
 
@@ -672,3 +740,182 @@ def test_review_repros_rejected(
     if fans_out:
         # The oracle observes the multiplication the gate refused to run.
         assert fan_out(db, query)
+
+
+# R4 review repros, verbatim. Each passed the v1 name-only gate and fans out.
+R4_CARTESIAN = """WITH a AS (
+  SELECT 'current' AS period_label,
+         COALESCE(NULLIF(COALESCE(NULLIF(COALESCE(NULLIF(f.channel, 'online'), '1'), 'in_store'), '01'), 'in_app'), '001') AS k1,
+         1 AS k2, COUNT(1) AS n
+  FROM fact_transactions AS f WHERE f.txn_date >= ? AND f.txn_date < ?
+  GROUP BY 2, 3 HAVING COUNT(DISTINCT f.user_id) >= ?
+), b AS (
+  SELECT 'current' AS period_label, 1 AS k1,
+         COALESCE(NULLIF(COALESCE(NULLIF(COALESCE(NULLIF(s.channel, 'online'), '1'), 'in_store'), '01'), 'in_app'), '001') AS k2,
+         COUNT(1) AS m
+  FROM fact_sessions AS s WHERE s.session_date >= ? AND s.session_date < ?
+  GROUP BY 2, 3 HAVING COUNT(DISTINCT s.user_id) >= ?
+)
+SELECT a.k1, b.k2, a.n, b.m FROM a INNER JOIN b
+ON a.period_label = b.period_label AND a.k1 = b.k1 AND a.k2 = b.k2 LIMIT ?"""
+
+R4_DATE_TRUNC_VARCHAR = """WITH a AS (
+  SELECT 'current' AS period_label, DATE_TRUNC('month', s.session_date) AS k, COUNT(1) AS m
+  FROM fact_sessions AS s WHERE s.session_date >= ? AND s.session_date < ?
+  GROUP BY 2 HAVING COUNT(DISTINCT s.user_id) >= ?
+), b AS (
+  SELECT 'current' AS period_label,
+         COALESCE(NULLIF(COALESCE(NULLIF(COALESCE(NULLIF(f.channel, 'online'), '2025-01-01'), 'in_store'), '2025-1-01'), 'in_app'), '2025-01-1') AS k,
+         COUNT(1) AS n
+  FROM fact_transactions AS f WHERE f.txn_date >= ? AND f.txn_date < ?
+  GROUP BY 2 HAVING COUNT(DISTINCT f.user_id) >= ?
+)
+SELECT a.k, a.m, b.n FROM a INNER JOIN b
+ON a.period_label = b.period_label AND a.k = b.k LIMIT ?"""
+
+R4_DATE_TRUNC_VARCHAR_SWAPPED = R4_DATE_TRUNC_VARCHAR.replace(
+    "FROM a INNER JOIN b\nON a.period_label = b.period_label AND a.k = b.k LIMIT ?",
+    "FROM b INNER JOIN a ON b.period_label = a.period_label AND b.k = a.k LIMIT ?",
+)
+
+R4_UNION_BIGINT_DOUBLE = """WITH a AS (
+  SELECT 'current' AS period_label,
+         CAST(COALESCE(NULLIF(COALESCE(NULLIF(COALESCE(NULLIF(f.channel, 'online'), '100000000000000001'), 'in_store'), '100000000000000002'), 'in_app'), '100000000000000003') AS BIGINT) AS k,
+         COUNT(1) AS n
+  FROM fact_transactions AS f WHERE f.txn_date >= ? AND f.txn_date < ?
+  GROUP BY 2 HAVING COUNT(DISTINCT f.user_id) >= ?
+  UNION ALL
+  SELECT 'reference' AS period_label, CAST(0 AS DOUBLE) AS k, COUNT(1) AS n
+  FROM fact_transactions AS f WHERE f.txn_date >= ? AND f.txn_date < ?
+  GROUP BY 2 HAVING COUNT(DISTINCT f.user_id) >= ?
+), top_keys AS (
+  SELECT k FROM a WHERE period_label = 'current' LIMIT ?
+)
+SELECT a.period_label, a.k, a.n FROM a INNER JOIN top_keys ON a.k = top_keys.k LIMIT ?"""
+
+# (id, SQL, params, first L3 rejection, EXPLAIN shows an implicit join cast)
+R4 = [
+    ("R4-cast-free-cartesian", R4_CARTESIAN, SCAN + SCAN + [LIMIT],
+     "JOIN_KEY_TYPE_MISMATCH", True),
+    ("R4-cast-free-date-trunc-varchar", R4_DATE_TRUNC_VARCHAR, SCAN + SCAN + [LIMIT],
+     "JOIN_KEY_TYPE_MISMATCH", True),
+    ("R4-cast-free-date-trunc-varchar-swapped", R4_DATE_TRUNC_VARCHAR_SWAPPED,
+     SCAN + SCAN + [LIMIT], "JOIN_KEY_TYPE_MISMATCH", True),
+    ("R4-union-all-bigint-double-top-keys", R4_UNION_BIGINT_DOUBLE,
+     SCAN + SCAN + [LIMIT, LIMIT], "UNION_TYPE_MISMATCH", False),
+]  # fmt: skip
+
+
+@pytest.mark.parametrize(
+    ("sql", "params", "runtime", "cast"), [pytest.param(*r[1:], id=r[0]) for r in R4]
+)
+def test_r4_repros_rejected_by_every_layer(
+    catalog: SemanticCatalog,
+    db: duckdb.DuckDBPyConnection,
+    sql: str,
+    params: list[SqlParameter],
+    runtime: str,
+    cast: bool,
+) -> None:
+    query = _query(sql, params)
+    # L1+L2+L4, zero DB calls: nested COALESCE/NULLIF keys are outside the grammar.
+    with pytest.raises(AnalysisError) as static:
+        check_query(query, catalog)
+    assert static.value.details == "UNCLASSIFIABLE_GRAIN"
+    assert static.value.rejection and static.value.rejection.layer == "L4"
+    # L3 on its own, as if the static gate had been bypassed.
+    report = check_query_runtime(query, catalog, db)
+    assert not report.passed and report.rejection is not None
+    assert report.rejection.reason_code == runtime
+    assert report.rejection.layer == "L3"
+    plan = db.execute(
+        "EXPLAIN (FORMAT JSON) " + sql, [p.value for p in params]
+    ).fetchall()
+    if cast:
+        with pytest.raises(AnalysisError, match="IMPLICIT_JOIN_CAST"):
+            _plan_checks(json.loads(plan[0][1]), 10**9)
+    # The improved oracle sees the multiplication, including the swapped sides.
+    assert fan_out(db, query)
+
+
+def test_oracle_catches_fan_out_on_either_side(
+    db: duckdb.DuckDBPyConnection,
+) -> None:
+    original = fan_out(db, _query(R4_DATE_TRUNC_VARCHAR, SCAN + SCAN + [LIMIT]))
+    swapped = fan_out(db, _query(R4_DATE_TRUNC_VARCHAR_SWAPPED, SCAN + SCAN + [LIMIT]))
+    assert "joined=3 left=1/1 right=3/3" in original[0]
+    # n_joined == n_left here; only min(n_left, n_right) exposes it.
+    assert "joined=3 left=3/3 right=1/1" in swapped[0]
+
+
+def _pair(a_key: str, b_key: str) -> str:
+    return (
+        f"WITH a AS (SELECT 'current' AS period_label, {a_key} AS k, COUNT(1) AS m "
+        f"{SES} GROUP BY 2 {SH}), b AS (SELECT 'current' AS period_label, {b_key} "
+        f"AS k, COUNT(1) AS n {TXN} GROUP BY 2 {TH}) SELECT a.k, a.m, b.n FROM a "
+        "INNER JOIN b ON a.period_label = b.period_label AND a.k = b.k LIMIT ?"
+    )
+
+
+UNION_DATE = (
+    "WITH a AS (SELECT 'current' AS period_label, DATE_TRUNC('month', f.txn_date) "
+    f"AS k, COUNT(1) AS n {TXN} GROUP BY 2 {TH} UNION ALL SELECT 'reference' AS "
+    "period_label, CAST(DATE_TRUNC('month', f.txn_date) AS DATE) AS k, COUNT(1) "
+    f"AS n {TXN} GROUP BY 2 {TH}), top_keys AS (SELECT k FROM a WHERE "
+    "period_label = 'current' LIMIT ?) SELECT a.period_label, a.k, a.n FROM a "
+    "INNER JOIN top_keys ON a.k = top_keys.k LIMIT ?"
+)
+
+
+@pytest.mark.parametrize(
+    ("sql", "params", "detail", "sub_reason"),
+    [
+        pytest.param(
+            _pair("DATE_TRUNC('month', s.session_date)", "f.channel"),
+            SCAN + SCAN + [LIMIT],
+            "JOIN_KEY_TYPE_MISMATCH",
+            "",
+            id="timestamp-vs-varchar",
+        ),
+        pytest.param(
+            _pair(
+                "CAST(DATE_TRUNC('month', s.session_date) AS DATE)",
+                "DATE_TRUNC('month', f.txn_date)",
+            ),
+            SCAN + SCAN + [LIMIT],
+            "JOIN_KEY_TYPE_MISMATCH",
+            "",
+            id="date-vs-timestamp",
+        ),
+        pytest.param(
+            _pair(
+                "DATE_TRUNC('month', s.session_date)",
+                "DATE_TRUNC('week', f.txn_date)",
+            ),
+            SCAN + SCAN + [LIMIT],
+            "UNSAFE_JOIN",
+            "GRAIN_UNIT_MISMATCH",
+            id="month-vs-week",
+        ),
+        pytest.param(
+            UNION_DATE,
+            SCAN + SCAN + [LIMIT, LIMIT],
+            "UNION_TYPE_MISMATCH",
+            "",
+            id="union-timestamp-vs-date",
+        ),
+    ],
+)
+def test_clean_expression_type_mismatches_rejected_by_l2(
+    catalog: SemanticCatalog,
+    sql: str,
+    params: list[SqlParameter],
+    detail: str,
+    sub_reason: str,
+) -> None:
+    with pytest.raises(AnalysisError) as err:
+        check_query(_query(sql, params), catalog)
+    assert err.value.details == detail
+    assert err.value.rejection is not None
+    assert err.value.rejection.layer == "L2"
+    assert err.value.rejection.sub_reason == sub_reason

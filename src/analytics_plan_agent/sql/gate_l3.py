@@ -24,6 +24,7 @@ from .gate_models import (
     ProbeMeasurement,
     RuntimeGuardReport,
     StaticGateReport,
+    TypedGrain,
     reject,
 )
 
@@ -188,15 +189,14 @@ class SnapshotGuard:
         return schemas
 
     def probe(self, body: exp.Expr, ctes: list[exp.CTE], width: int) -> tuple[int, ...]:
-        from .safety import check_query_static
-
         if self.probes >= self.catalog.raw["policies"]["max_runtime_probes"]:
             _fail("QUERY_TOO_COMPLEX")
         sql, params = _bindings(_prefix(body, ctes), self.query.params)
         sql += " LIMIT ?"
         params.append(SqlParameter(kind="integer", source="limit", value=1))
         probe = self.query.model_copy(update={"sql_template": sql, "params": params})
-        check_query_static(probe, self.catalog)
+        # L1 only: a probe must stay valid when L2 is the layer being bypassed.
+        parse_query(probe, self.catalog, GateMode(probe.origin))
         self.probes += 1
         rows = self.execute(sql, params)
         if (
@@ -373,8 +373,14 @@ def check_query_runtime(
                     schemas[name] = guard.schema(name, [], name)
             if any(schemas[lhs][a] != schemas[rhs][b] for a, b in pairs):
                 _fail("JOIN_KEY_TYPE_MISMATCH", f"{lhs}/{rhs}")
-        grains, _ = analyze_grains(tree, catalog, query.params)
-        for name, grain in grains.items():
+        try:
+            grains: dict[str, TypedGrain] | None
+            grains, _ = analyze_grains(tree, catalog, query.params)
+        except AnalysisError:
+            # Standalone use: without a static grain, probe every INNER join
+            # under the strictest (equal-grain) rules.
+            grains = None
+        for name, grain in (grains or {}).items():
             if any(schemas[name][k.output_name] != k.col_type for k in grain.keys):
                 _fail("TYPE_DRIFT_DETECTED", name)
         described = True
@@ -395,7 +401,11 @@ def check_query_runtime(
             if name in tables:
                 guard.physical_counts(select, left, join)
             else:
-                keys = {k.output_name for k in grains[name].keys}
+                keys = (
+                    {k.output_name for k in grains[name].keys}
+                    if grains is not None
+                    else {a for a, _ in pairs}
+                )
                 equal = join.kind == "INNER" and keys == {a for a, _ in pairs}
                 guard.cte_counts(left, join, pairs, equal, tree.ctes)
     except AnalysisError as err:
