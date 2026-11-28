@@ -1,0 +1,13 @@
+{
+  "columns": [
+    "transactions",
+    "conversion_rate"
+  ],
+  "rows": [
+    {
+      "transactions": 51,
+      "conversion_rate": "0.2982456140350877192982456140"
+    }
+  ],
+  "comparisons": []
+}

@@ -1,0 +1,57 @@
+{
+  "columns": [
+    "month",
+    "gross_volume"
+  ],
+  "rows": [
+    {
+      "month": "2025-06-01",
+      "gross_volume": "99708.53"
+    },
+    {
+      "month": "2025-07-01",
+      "gross_volume": "105495.16"
+    },
+    {
+      "month": "2025-08-01",
+      "gross_volume": "99370.99"
+    },
+    {
+      "month": "2025-09-01",
+      "gross_volume": "94776.54"
+    },
+    {
+      "month": "2025-10-01",
+      "gross_volume": "96810.33"
+    },
+    {
+      "month": "2025-11-01",
+      "gross_volume": "90364.96"
+    },
+    {
+      "month": "2025-12-01",
+      "gross_volume": "126546.18"
+    },
+    {
+      "month": "2026-01-01",
+      "gross_volume": "93861.35"
+    },
+    {
+      "month": "2026-02-01",
+      "gross_volume": "97169.87"
+    },
+    {
+      "month": "2026-03-01",
+      "gross_volume": "97513.11"
+    },
+    {
+      "month": "2026-04-01",
+      "gross_volume": "93931.31"
+    },
+    {
+      "month": "2026-05-01",
+      "gross_volume": "94372.62"
+    }
+  ],
+  "comparisons": []
+}

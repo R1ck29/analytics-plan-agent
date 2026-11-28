@@ -1,0 +1,47 @@
+{
+  "columns": [
+    "channel",
+    "region",
+    "sessions",
+    "conversion_rate"
+  ],
+  "rows": [
+    {
+      "channel": "in_app",
+      "region": "cross_border",
+      "sessions": 303,
+      "conversion_rate": "0.2244224422442244224422442244"
+    },
+    {
+      "channel": "in_app",
+      "region": "domestic",
+      "sessions": 1260,
+      "conversion_rate": "0.3023809523809523809523809524"
+    },
+    {
+      "channel": "in_store",
+      "region": "cross_border",
+      "sessions": 285,
+      "conversion_rate": "0.2245614035087719298245614035"
+    },
+    {
+      "channel": "in_store",
+      "region": "domestic",
+      "sessions": 1494,
+      "conversion_rate": "0.3085676037483266398929049531"
+    },
+    {
+      "channel": "online",
+      "region": "cross_border",
+      "sessions": 330,
+      "conversion_rate": "0.2424242424242424242424242424"
+    },
+    {
+      "channel": "online",
+      "region": "domestic",
+      "sessions": 1329,
+      "conversion_rate": "0.3039879608728367193378480060"
+    }
+  ],
+  "comparisons": []
+}

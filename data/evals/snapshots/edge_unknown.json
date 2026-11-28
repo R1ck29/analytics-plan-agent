@@ -1,0 +1,13 @@
+{
+  "columns": [
+    "merchant_category",
+    "sessions"
+  ],
+  "rows": [
+    {
+      "merchant_category": "UNKNOWN",
+      "sessions": 249
+    }
+  ],
+  "comparisons": []
+}

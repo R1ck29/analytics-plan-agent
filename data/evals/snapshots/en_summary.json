@@ -1,0 +1,15 @@
+{
+  "columns": [
+    "gross_volume",
+    "transactions",
+    "unique_users"
+  ],
+  "rows": [
+    {
+      "gross_volume": "289792.12",
+      "transactions": 4592,
+      "unique_users": 2829
+    }
+  ],
+  "comparisons": []
+}

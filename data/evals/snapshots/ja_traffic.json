@@ -1,0 +1,13 @@
+{
+  "columns": [
+    "sessions",
+    "conversion_rate"
+  ],
+  "rows": [
+    {
+      "sessions": 4998,
+      "conversion_rate": "0.3051220488195278111244497799"
+    }
+  ],
+  "comparisons": []
+}

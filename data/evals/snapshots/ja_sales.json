@@ -1,0 +1,21 @@
+{
+  "columns": [
+    "channel",
+    "gross_volume"
+  ],
+  "rows": [
+    {
+      "channel": "in_app",
+      "gross_volume": "97919.46"
+    },
+    {
+      "channel": "in_store",
+      "gross_volume": "92019.08"
+    },
+    {
+      "channel": "online",
+      "gross_volume": "99853.58"
+    }
+  ],
+  "comparisons": []
+}

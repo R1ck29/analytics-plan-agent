@@ -1,0 +1,347 @@
+"""Check SQL and its positional bindings independently of compiler metadata."""
+
+from datetime import date, timedelta
+from decimal import Decimal
+from typing import NoReturn
+
+import sqlglot
+from sqlglot import exp
+from sqlglot.errors import SqlglotError
+from sqlglot.optimizer.scope import Scope, traverse_scope
+from sqlglot.tokens import TokenType
+
+from ..domain.errors import AnalysisError
+from ..domain.models import CompiledQuery, SqlParameter
+from ..semantic.catalog import SemanticCatalog
+
+# A closed expression vocabulary also excludes side-effecting scalar functions.
+_NODES = frozenset(
+    [
+        "alias",
+        "and",
+        "cast",
+        "coalesce",
+        "column",
+        "count",
+        "cte",
+        "datatype",
+        "distinct",
+        "div",
+        "eq",
+        "from",
+        "greatest",
+        "group",
+        "gte",
+        "having",
+        "identifier",
+        "in",
+        "join",
+        "limit",
+        "literal",
+        "lt",
+        "not",
+        "nullif",
+        "order",
+        "ordered",
+        "paren",
+        "placeholder",
+        "select",
+        "sum",
+        "table",
+        "tablealias",
+        "timestamptrunc",
+        "tuple",
+        "union",
+        "var",
+        "where",
+        "with",
+    ]
+)
+
+
+def _reject(reason: str) -> NoReturn:
+    raise AnalysisError("SQL_SAFETY_REJECTED", reason)
+
+
+def _parse(sql: str, params: list[SqlParameter]) -> exp.Select:
+    if len(sql) > 50000:
+        _reject("PARAM_MISMATCH")
+    if ";" in sql:
+        _reject("MULTI_STATEMENT")
+    if any(marker in sql for marker in ("--", "/*", "#")):
+        _reject("SQL_COMMENT_FORBIDDEN")
+    if "$" in sql:
+        _reject("PARAM_MISMATCH")
+    # Number positional placeholders in a private parse copy. AST traversal order
+    # differs from execution order (notably in WITH ... SELECT ... LIMIT).
+    tokens = sqlglot.Dialect.get_or_raise("duckdb").tokenize(sql)
+    slots = [t for t in tokens if t.token_type == TokenType.PLACEHOLDER]
+    if len(slots) != len(params):
+        _reject("PARAM_MISMATCH")
+    start = 0
+    parts = []
+    for number, token in enumerate(slots):
+        parts.extend([sql[start : token.start], f"${number + 1}"])
+        start = token.end + 1
+    statements = sqlglot.parse("".join(parts) + sql[start:], read="duckdb")
+    if len(statements) != 1 or not isinstance(statements[0], exp.Select):
+        _reject("NON_SELECT_STATEMENT")
+    return statements[0]
+
+
+def _bound(
+    node: exp.Expression | None, params: list[SqlParameter], source: str
+) -> object:
+    if isinstance(node, exp.Placeholder) and node.name.isdigit():
+        param = params[int(node.name) - 1]
+        if param.source == source:
+            return param.value
+    return None
+
+
+def _and_terms(node: exp.Expression | None) -> list[exp.Expression]:
+    if isinstance(node, exp.And):
+        return _and_terms(node.this) + _and_terms(node.expression)
+    if isinstance(node, exp.Paren):
+        return _and_terms(node.this)
+    return [] if node is None else [node]
+
+
+def _is_column(node: exp.Expression, table_alias: str, name: str) -> bool:
+    return (
+        isinstance(node, exp.Column)
+        and node.name == name
+        and node.table in ("", table_alias)
+    )
+
+
+def _check_population(
+    select: exp.Select,
+    alias: str,
+    table: str,
+    catalog: SemanticCatalog,
+    params: list[SqlParameter],
+) -> None:
+    definition = catalog.raw["tables"][table]
+    date_column = definition["date_column"]
+    policy = catalog.raw["policies"]
+    where = select.args.get("where")
+    dates = {
+        term.key: _bound(term.expression, params, "period")
+        for term in _and_terms(where.this if where else None)
+        if isinstance(term, (exp.GTE, exp.LT))
+        and _is_column(term.this, alias, date_column)
+    }
+    start, end = dates.get("gte"), dates.get("lt")
+    if not (
+        isinstance(start, date)
+        and isinstance(end, date)
+        and 0 < (end - start).days <= policy["max_lookback_days"]
+        and date.fromisoformat(policy["earliest_date"]) <= start
+        and end <= date.fromisoformat(policy["latest_date"]) + timedelta(days=1)
+    ):
+        _reject("MISSING_DATE_BOUND")
+    if select.args.get("group"):
+        having = select.args.get("having")
+        for condition in _and_terms(having.this if having else None):
+            if not isinstance(condition, exp.GTE) or not isinstance(
+                condition.this, exp.Count
+            ):
+                continue
+            distinct = condition.this.this
+            threshold = _bound(condition.expression, params, "policy")
+            if (
+                isinstance(distinct, exp.Distinct)
+                and len(distinct.expressions) == 1
+                and _is_column(
+                    distinct.expressions[0], alias, definition["user_id_column"]
+                )
+                and type(threshold) is int
+                and threshold >= policy["min_group_users"]
+            ):
+                return
+        _reject("MISSING_MIN_GROUP_HAVING")
+
+
+def _grain(source: Scope) -> set[str] | None:
+    """Recover grouping keys from the independent fact aggregations in a CTE."""
+    query = source.expression
+    branches = list(query.flatten()) if isinstance(query, exp.Union) else [query]
+    grains = []
+    labels = set()
+    for branch in branches:
+        if not isinstance(branch, exp.Select) or not branch.find(exp.AggFunc):
+            return None
+        label = next(
+            (p.unalias() for p in branch.expressions if p.alias == "period_label"), None
+        )
+        if (
+            not isinstance(label, exp.Literal)
+            or not label.is_string
+            or label.this in labels
+        ):
+            return None
+        labels.add(label.this)
+        keys = {"period_label"}
+        if group := branch.args.get("group"):
+            for key in group.expressions:
+                if not isinstance(key, exp.Literal) or not key.is_int:
+                    return None
+                pos = int(key.this)
+                if not 1 <= pos <= len(branch.expressions):
+                    return None
+                keys.add(branch.expressions[pos - 1].alias_or_name)
+        grains.append(keys)
+    return grains[0] if all(g == grains[0] for g in grains) else None
+
+
+def _check_joins(select: exp.Select, scope: Scope, catalog: SemanticCatalog) -> None:
+    for join in select.args.get("joins", []):
+        sources = scope.selected_sources
+        left = select.args["from_"].this.alias_or_name
+        right = join.this.alias_or_name
+        if (
+            len(sources) != 2
+            or join.method
+            or join.kind == "CROSS"
+            or not join.args.get("on")
+        ):
+            _reject("UNSAFE_JOIN")
+        keys = set()
+        for eq in _and_terms(join.args["on"]):
+            if (
+                not isinstance(eq, exp.EQ)
+                or not isinstance(eq.left, exp.Column)
+                or not isinstance(eq.right, exp.Column)
+            ):
+                _reject("UNSAFE_JOIN")
+            if {eq.left.table, eq.right.table} != {
+                left,
+                right,
+            } or eq.left.name != eq.right.name:
+                _reject("UNSAFE_JOIN")
+            keys.add(eq.left.name)
+        lhs, rhs = sources[left][1], sources[right][1]
+        if isinstance(lhs, exp.Table) and isinstance(rhs, exp.Table):
+            if not any(
+                join.side == rule["join_type"]
+                and lhs.name == rule["left_table"]
+                and rhs.name == rule["right_table"]
+                and keys == {rule["left_key"]}
+                for rule in catalog.raw["allowed_joins"]
+            ):
+                _reject("UNSAFE_JOIN")
+        elif isinstance(lhs, Scope) and isinstance(rhs, Scope):
+            if join.side == "FULL" and keys == _grain(lhs) == _grain(rhs):
+                continue
+            # Current-period top keys are a limited projection of the very
+            # same pre-aggregated measures on the left.
+            ranked = rhs.expression
+            if (
+                join.kind == "INNER"
+                and isinstance(ranked, exp.Select)
+                and set(ranked.named_selects) == keys
+                and all(isinstance(p, exp.Column) for p in ranked.expressions)
+                and len(rhs.selected_sources) == 1
+                and next(iter(rhs.selected_sources.values()))[1] is lhs
+                and ranked.args.get("limit")
+                and ranked.args.get("where")
+                == exp.Where(this=exp.column("period_label").eq("current"))
+            ):
+                continue
+            _reject("UNSAFE_JOIN")
+        else:
+            _reject("UNSAFE_JOIN")
+
+
+def _check_scope(
+    scope: Scope, catalog: SemanticCatalog, params: list[SqlParameter]
+) -> None:
+    select = scope.expression
+    if not isinstance(select, exp.Select):
+        return
+    forbidden = catalog.raw["forbidden_output_columns"]
+    for project in select.expressions:
+        if project.alias_or_name in forbidden or any(
+            c.name in forbidden and not c.find_ancestor(exp.Count)
+            for c in project.find_all(exp.Column)
+        ):
+            _reject("PII_COLUMN_EXPOSED")
+
+    columns = {}
+    facts = {}
+    for alias, (_, source) in scope.selected_sources.items():
+        if isinstance(source, Scope):
+            if not isinstance(source.expression, exp.Query):
+                _reject("UNAPPROVED_RELATION")
+            columns[alias] = set(source.expression.named_selects)
+        elif (
+            isinstance(source, exp.Table)
+            and isinstance(source.this, exp.Identifier)
+            and not source.db
+            and not source.catalog
+            and source.name in catalog.raw["tables"]
+        ):
+            config = catalog.raw["tables"][source.name]
+            columns[alias] = set(config["allowed_columns"])
+            if config["role"] == "fact":
+                facts[alias] = source.name
+        else:
+            _reject("UNAPPROVED_RELATION")
+    _check_joins(select, scope, catalog)
+    for column in scope.columns:
+        matches = [
+            alias
+            for alias, names in columns.items()
+            if column.table in ("", alias) and column.name in names
+        ]
+        if len(matches) != 1 or column.db or column.catalog:
+            _reject("UNAPPROVED_COLUMN")
+    if select.args.get("group") and not facts:
+        _reject("MISSING_MIN_GROUP_HAVING")
+    for alias, table in facts.items():
+        _check_population(select, alias, table, catalog, params)
+        if not any(p.find(exp.AggFunc) for p in select.expressions):
+            _reject("MISSING_MIN_GROUP_HAVING")
+
+
+def check_query(query: CompiledQuery, catalog: SemanticCatalog) -> None:
+    """Reject unsupported SQL before opening a connection or executing a control."""
+    types = {
+        "date": date,
+        "integer": int,
+        "string": str,
+        "boolean": bool,
+        "decimal": Decimal,
+    }
+    params = query.params
+    if any(
+        not isinstance(p, SqlParameter)
+        or type(p.value) is not types.get(p.kind)
+        or p.source not in {"period", "filter", "policy", "limit"}
+        for p in params
+    ):
+        _reject("PARAM_MISMATCH")
+    try:
+        tree = _parse(query.sql_template, params)
+        if tree.find(exp.Star):
+            _reject("WILDCARD_FORBIDDEN")
+        # Validate relations before functions so table-valued readers produce
+        # the same policy verdict as other unapproved data sources.
+        if any(alias.args.get("columns") for alias in tree.find_all(exp.TableAlias)):
+            _reject("UNAPPROVED_COLUMN")
+        for scope in traverse_scope(tree):
+            _check_scope(scope, catalog, params)
+        for limit in tree.find_all(exp.Limit):
+            cap = _bound(limit.expression, params, "limit")
+            if (
+                type(cap) is not int
+                or not 0 < cap <= catalog.raw["policies"]["max_result_rows"]
+            ):
+                _reject("LIMIT_VIOLATION")
+        if not tree.args.get("limit"):
+            _reject("LIMIT_VIOLATION")
+        if any(node.key not in _NODES for node in tree.walk()):
+            _reject("NON_SELECT_STATEMENT")
+    except (SqlglotError, RecursionError, KeyError, IndexError):
+        _reject("NON_SELECT_STATEMENT")
