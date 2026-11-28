@@ -344,3 +344,138 @@ def test_parenthesized_conjunction(catalog: SemanticCatalog) -> None:
         ),
         catalog,
     )
+
+
+# Aggregated CTEs keyed on period_label (+ channel) over two fact tables.
+# DuckDB binds CTE columns case-insensitively and resolves a duplicate output
+# name to its first occurrence, so ambiguous names must never establish grain.
+TXN = "FROM fact_transactions AS f WHERE f.txn_date >= ? AND f.txn_date < ?"
+SES = "FROM fact_sessions AS s WHERE s.session_date >= ? AND s.session_date < ?"
+TXN_HAVING = "HAVING COUNT(DISTINCT f.user_id) >= ?"
+SES_HAVING = "HAVING COUNT(DISTINCT s.user_id) >= ?"
+TWO_SCANS = [START, END, MIN_GROUP, START, END, MIN_GROUP]
+
+
+def _dup_alias(second: str) -> str:
+    return (
+        f"WITH a AS (SELECT 'current' AS period_label, f.channel AS {second}, "
+        f"COUNT(1) AS n {TXN} GROUP BY 2 {TXN_HAVING}), "
+        f"b AS (SELECT 'current' AS period_label, s.channel AS {second}, "
+        f"COUNT(1) AS m {SES} GROUP BY 2 {SES_HAVING}) "
+        "SELECT a.n, b.m FROM a INNER JOIN b "
+        f"ON a.period_label = b.period_label AND a.{second} = b.{second} LIMIT ?"
+    )
+
+
+def _case_alias(region: str) -> str:
+    return (
+        "WITH a AS (SELECT 'current' AS period_label, f.channel AS channel, "
+        f"f.region AS {region}, COUNT(1) AS n {TXN} GROUP BY 2, 3 {TXN_HAVING}), "
+        "b AS (SELECT 'current' AS period_label, s.channel AS channel, "
+        f"s.region AS {region}, COUNT(1) AS m {SES} GROUP BY 2, 3 {SES_HAVING}) "
+        "SELECT a.channel, a.n, b.m FROM a INNER JOIN b "
+        "ON a.period_label = b.period_label AND a.channel = b.channel "
+        f"AND a.{region} = b.{region} LIMIT ?"
+    )
+
+
+def _shadow_top_keys(shadow: str) -> str:
+    return (
+        "WITH a AS (SELECT 'current' AS period_label, f.channel AS channel, "
+        f"COUNT(1) AS n {TXN} GROUP BY 2 {TXN_HAVING} "
+        "UNION ALL SELECT 'reference' AS period_label, f.channel AS channel, "
+        f"COUNT(1) AS n {TXN} GROUP BY 2 {TXN_HAVING}), "
+        f"m AS (SELECT {shadow}a.period_label AS period_label, a.channel AS channel, "
+        "a.n AS n FROM a), "
+        "k AS (SELECT channel FROM m WHERE period_label = 'current' LIMIT ?) "
+        "SELECT m.channel, m.n FROM m INNER JOIN k ON m.channel = k.channel LIMIT ?"
+    )
+
+
+def _shadow_fact_join(shadow: str) -> str:
+    return (
+        "WITH a AS (SELECT 'current' AS period_label, f.channel AS channel, "
+        f"COUNT(1) AS n {TXN} GROUP BY 2 {TXN_HAVING}), "
+        "b AS (SELECT 'current' AS period_label, s.channel AS channel, "
+        f"COUNT(1) AS m {SES} GROUP BY 2 {SES_HAVING}), "
+        f"ma AS (SELECT a.period_label AS period_label, {shadow}a.channel AS channel, "
+        "a.n AS n FROM a), "
+        f"mb AS (SELECT b.period_label AS period_label, {shadow}b.channel AS channel, "
+        "b.m AS m FROM b) "
+        "SELECT ma.channel, ma.n, mb.m FROM ma INNER JOIN mb "
+        "ON ma.period_label = mb.period_label AND ma.channel = mb.channel LIMIT ?"
+    )
+
+
+GRAIN_ALIAS_CASES = [
+    # (id, unsafe SQL, safe twin differing only in output naming, params)
+    (
+        "dup-alias",
+        _dup_alias("period_label"),
+        _dup_alias("channel"),
+        TWO_SCANS + [LIMIT],
+    ),
+    (
+        "case-alias",
+        _case_alias('"CHANNEL"'),
+        _case_alias("region"),
+        TWO_SCANS + [LIMIT],
+    ),
+    (
+        "shadow-top-keys",
+        _shadow_top_keys("'current' AS period_label, "),
+        _shadow_top_keys(""),
+        TWO_SCANS + [LIMIT, LIMIT],
+    ),
+    (
+        "shadow-fact-join",
+        _shadow_fact_join("'x' AS channel, "),
+        _shadow_fact_join(""),
+        TWO_SCANS + [LIMIT],
+    ),
+]
+
+
+@pytest.mark.parametrize(
+    ("sql", "params"),
+    [pytest.param(bad, p, id="S19-" + name) for name, bad, _, p in GRAIN_ALIAS_CASES],
+)
+def test_grain_rejects_ambiguous_output_names(
+    catalog: SemanticCatalog, sql: str, params: list[SqlParameter]
+) -> None:
+    with pytest.raises(AnalysisError) as exc:
+        check_query(candidate(sql, params), catalog)
+    assert (exc.value.code, exc.value.details) == ("SQL_SAFETY_REJECTED", "UNSAFE_JOIN")
+
+
+@pytest.mark.parametrize(
+    ("sql", "params"),
+    [pytest.param(ok, p, id="S19-" + name) for name, _, ok, p in GRAIN_ALIAS_CASES],
+)
+def test_grain_accepts_unambiguous_twin(
+    catalog: SemanticCatalog, sql: str, params: list[SqlParameter]
+) -> None:
+    check_query(candidate(sql, params), catalog)
+
+
+@pytest.mark.parametrize(
+    "group",
+    [pytest.param("2, 2", id="repeated-position"), pytest.param("2, 9", id="range")],
+)
+def test_grain_rejects_bad_group_positions(
+    catalog: SemanticCatalog, group: str
+) -> None:
+    sql = _case_alias("region").replace("GROUP BY 2, 3", "GROUP BY " + group)
+    with pytest.raises(AnalysisError) as exc:
+        check_query(candidate(sql, TWO_SCANS + [LIMIT]), catalog)
+    assert (exc.value.code, exc.value.details) == ("SQL_SAFETY_REJECTED", "UNSAFE_JOIN")
+
+
+def test_grain_key_matching_is_case_insensitive(catalog: SemanticCatalog) -> None:
+    # DuckDB binds "Channel" and channel to the same key; so does the gate.
+    sql = (
+        _shadow_fact_join("")
+        .replace("a.channel AS channel", 'a.channel AS "Channel"')
+        .replace("ma.channel", 'ma."Channel"')
+    )
+    check_query(candidate(sql, TWO_SCANS + [LIMIT]), catalog)

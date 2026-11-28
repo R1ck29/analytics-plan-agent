@@ -167,24 +167,44 @@ def _check_population(
         _reject("MISSING_MIN_GROUP_HAVING")
 
 
+def _output_names(select: exp.Select) -> list[str] | None:
+    """Return a projection's output names as DuckDB binds them, if unambiguous.
+
+    DuckDB resolves CTE columns case-insensitively and binds a reference to the
+    first of several same-named outputs, so a key is identified by its casefolded
+    name only when no other output shares it.
+    """
+    names = [p.alias_or_name.casefold() for p in select.expressions]
+    if not all(names) or len(names) != len(set(names)):
+        return None
+    return names
+
+
 def _grain(source: Scope) -> set[str] | None:
     """Recover the unique keys of a CTE built from independent fact aggregations.
 
     Aggregations are unique on their GROUP BY positions plus ``period_label``.
     An unaggregated projection of such CTEs keeps that grain only when every
     upstream relation shares it and each key is passed through unchanged.
+    Keys are casefolded output names; any projection with empty or colliding
+    names has no recoverable grain.
     """
     query = source.expression
     if isinstance(query, exp.Select) and not query.find(exp.AggFunc):
         upstream = [s for _, s in source.selected_sources.values()]
-        if query.args.get("group") or not all(isinstance(s, Scope) for s in upstream):
+        names = _output_names(query)
+        if (
+            names is None
+            or query.args.get("group")
+            or not all(isinstance(s, Scope) for s in upstream)
+        ):
             return None
         grains = [_grain(s) for s in upstream if isinstance(s, Scope)]
         passed = {
-            p.alias_or_name
-            for p in query.expressions
+            name
+            for name, p in zip(names, query.expressions, strict=True)
             if isinstance(p.unalias(), exp.Column)
-            and p.unalias().name == p.alias_or_name
+            and p.unalias().name.casefold() == name
         }
         if not grains or grains[0] is None or any(g != grains[0] for g in grains):
             return None
@@ -195,9 +215,10 @@ def _grain(source: Scope) -> set[str] | None:
     for branch in branches:
         if not isinstance(branch, exp.Select) or not branch.find(exp.AggFunc):
             return None
-        label = next(
-            (p.unalias() for p in branch.expressions if p.alias == "period_label"), None
-        )
+        names = _output_names(branch)
+        if names is None or "period_label" not in names:
+            return None
+        label = branch.expressions[names.index("period_label")].unalias()
         if (
             not isinstance(label, exp.Literal)
             or not label.is_string
@@ -207,13 +228,16 @@ def _grain(source: Scope) -> set[str] | None:
         labels.add(label.this)
         keys = {"period_label"}
         if group := branch.args.get("group"):
+            positions = []
             for key in group.expressions:
                 if not isinstance(key, exp.Literal) or not key.is_int:
                     return None
-                pos = int(key.this)
-                if not 1 <= pos <= len(branch.expressions):
-                    return None
-                keys.add(branch.expressions[pos - 1].alias_or_name)
+                positions.append(int(key.this))
+            if len(positions) != len(set(positions)) or not all(
+                1 <= pos <= len(names) for pos in positions
+            ):
+                return None
+            keys.update(names[pos - 1] for pos in positions)
         grains.append(keys)
     return grains[0] if all(g == grains[0] for g in grains) else None
 
@@ -241,16 +265,16 @@ def _check_joins(select: exp.Select, scope: Scope, catalog: SemanticCatalog) -> 
             if {eq.left.table, eq.right.table} != {
                 left,
                 right,
-            } or eq.left.name != eq.right.name:
+            } or eq.left.name.casefold() != eq.right.name.casefold():
                 _reject("UNSAFE_JOIN")
-            keys.add(eq.left.name)
+            keys.add(eq.left.name.casefold())
         lhs, rhs = sources[left][1], sources[right][1]
         if isinstance(lhs, exp.Table) and isinstance(rhs, exp.Table):
             if not any(
                 join.side == rule["join_type"]
                 and lhs.name == rule["left_table"]
                 and rhs.name == rule["right_table"]
-                and keys == {rule["left_key"]}
+                and keys == {rule["left_key"].casefold()}
                 for rule in catalog.raw["allowed_joins"]
             ):
                 _reject("UNSAFE_JOIN")
@@ -275,7 +299,8 @@ def _check_joins(select: exp.Select, scope: Scope, catalog: SemanticCatalog) -> 
                 and grain is not None
                 and keys == grain - {"period_label"}
                 and isinstance(ranked, exp.Select)
-                and set(ranked.named_selects) == keys
+                and (ranked_names := _output_names(ranked)) is not None
+                and set(ranked_names) == keys
                 and all(isinstance(p, exp.Column) for p in ranked.expressions)
                 and len(rhs.selected_sources) == 1
                 and next(iter(rhs.selected_sources.values()))[1] is lhs
