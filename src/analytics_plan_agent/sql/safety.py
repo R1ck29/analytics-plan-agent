@@ -167,79 +167,166 @@ def _check_population(
         _reject("MISSING_MIN_GROUP_HAVING")
 
 
+def _modified(node: exp.Expression, allowed: set[str]) -> bool:
+    """Whether a node sets any argument outside the compiler's vocabulary."""
+    return any(
+        value not in (None, False, [])
+        for key, value in node.args.items()
+        if key not in allowed
+    )
+
+
+_GROUP_ARGS = {"expressions"}
+_UNION_ARGS = {"this", "expression", "distinct"}
+
+
+def _check_shape(tree: exp.Select) -> None:
+    """Admit only the statement shapes the compiler and its controls emit.
+
+    The only WITH is the statement's own; GROUP BY lists plain columns or
+    positions; the only set operation is a plain UNION [ALL]. Modifiers such
+    as GROUP BY ALL, ROLLUP, TOTALS or UNION BY NAME carry their semantics in
+    flags rather than in AST nodes, so the node vocabulary alone misses them.
+    """
+    top = tree.args.get("with_")
+    if any(w is not top for w in tree.find_all(exp.With)):
+        _reject("NON_SELECT_STATEMENT")
+    for group in tree.find_all(exp.Group):
+        if (
+            _modified(group, _GROUP_ARGS)
+            or not group.expressions
+            or not all(
+                isinstance(key, exp.Column)
+                or (isinstance(key, exp.Literal) and key.is_int)
+                for key in group.expressions
+            )
+        ):
+            _reject("NON_SELECT_STATEMENT")
+    for operation in tree.find_all(exp.SetOperation):
+        if type(operation) is not exp.Union or _modified(operation, _UNION_ARGS):
+            _reject("NON_SELECT_STATEMENT")
+
+
 def _output_names(select: exp.Select) -> list[str] | None:
     """Return a projection's output names as DuckDB binds them, if unambiguous.
 
-    DuckDB resolves CTE columns case-insensitively and binds a reference to the
-    first of several same-named outputs, so a key is identified by its casefolded
-    name only when no other output shares it.
+    Only an explicit alias or a bare column reference has the same name in
+    sqlglot and DuckDB. DuckDB resolves CTE columns case-insensitively and
+    binds a reference to the first of several same-named outputs, so a key is
+    identified by its casefolded name only when no other output shares it.
     """
-    names = [p.alias_or_name.casefold() for p in select.expressions]
+    names = []
+    for projection in select.expressions:
+        if isinstance(projection, exp.Alias):
+            names.append(projection.alias.casefold())
+        elif isinstance(projection, exp.Column):
+            names.append(projection.name.casefold())
+        else:
+            return None
     if not all(names) or len(names) != len(set(names)):
         return None
     return names
 
 
-def _grain(source: Scope) -> set[str] | None:
+def _aggregates(select: exp.Select) -> bool:
+    # Only the branch's own projections decide; subtrees may hold other queries.
+    return any(p.find(exp.AggFunc) for p in select.expressions)
+
+
+def _branches(query: exp.Expr) -> list[exp.Select] | None:
+    if isinstance(query, exp.Select):
+        return [query]
+    if type(query) is exp.Union and not _modified(query, _UNION_ARGS):
+        left, right = _branches(query.this), _branches(query.expression)
+        return None if left is None or right is None else left + right
+    return None
+
+
+def _branch_grain(branch: exp.Select, names: list[str]) -> frozenset[str] | None:
+    """Keys of one fact aggregation: ``period_label`` plus its GROUP BY positions."""
+    if branch.args.get("with_") or not _aggregates(branch):
+        return None
+    positions = []
+    if group := branch.args.get("group"):
+        if _modified(group, _GROUP_ARGS) or not group.expressions:
+            return None
+        for key in group.expressions:
+            if not isinstance(key, exp.Literal) or not key.is_int:
+                return None
+            positions.append(int(key.this))
+    if len(positions) != len(set(positions)) or not all(
+        1 <= pos <= len(names) for pos in positions
+    ):
+        return None
+    keys = frozenset(["period_label", *(names[pos - 1] for pos in positions)])
+    # Anything that is neither a key nor an aggregate is unrecognised.
+    if not all(
+        name in keys or p.find(exp.AggFunc)
+        for name, p in zip(names, branch.expressions, strict=True)
+    ):
+        return None
+    return keys
+
+
+def _passthrough_grain(source: Scope, query: exp.Select) -> frozenset[str] | None:
+    """An unaggregated projection keeps the grain its upstream CTEs share.
+
+    Each key must be passed through unchanged; any join among the upstream
+    relations is checked against that grain by ``_check_joins``.
+    """
+    upstream = [s for _, s in source.selected_sources.values()]
+    names = _output_names(query)
+    if (
+        names is None
+        or not upstream
+        or not all(isinstance(s, Scope) for s in upstream)
+        or any(query.args.get(k) for k in ("with_", "group", "having"))
+    ):
+        return None
+    grains = {_grain(s) for s in upstream if isinstance(s, Scope)}
+    grain = grains.pop() if len(grains) == 1 else None
+    passed = {
+        name
+        for name, p in zip(names, query.expressions, strict=True)
+        if isinstance(p.unalias(), exp.Column) and p.unalias().name.casefold() == name
+    }
+    return grain if grain is not None and grain <= passed else None
+
+
+def _grain(source: Scope) -> frozenset[str] | None:
     """Recover the unique keys of a CTE built from independent fact aggregations.
 
-    Aggregations are unique on their GROUP BY positions plus ``period_label``.
-    An unaggregated projection of such CTEs keeps that grain only when every
-    upstream relation shares it and each key is passed through unchanged.
-    Keys are casefolded output names; any projection with empty or colliding
-    names has no recoverable grain.
+    Deny by default: only the shapes the compiler emits have a grain.
+
+    * A UNION [ALL] of aggregations whose branches have identical positional
+      output names, the same keys and distinct ``period_label`` literals.
+    * An unaggregated pass-through of CTEs that share one grain.
+
+    Anything else, including projections whose names are empty, colliding or
+    not an explicit alias or column, has no recoverable grain.
     """
     query = source.expression
-    if isinstance(query, exp.Select) and not query.find(exp.AggFunc):
-        upstream = [s for _, s in source.selected_sources.values()]
-        names = _output_names(query)
-        if (
-            names is None
-            or query.args.get("group")
-            or not all(isinstance(s, Scope) for s in upstream)
-        ):
-            return None
-        grains = [_grain(s) for s in upstream if isinstance(s, Scope)]
-        passed = {
-            name
-            for name, p in zip(names, query.expressions, strict=True)
-            if isinstance(p.unalias(), exp.Column)
-            and p.unalias().name.casefold() == name
-        }
-        if not grains or grains[0] is None or any(g != grains[0] for g in grains):
-            return None
-        return grains[0] if grains[0] <= passed else None
-    branches = list(query.flatten()) if isinstance(query, exp.Union) else [query]
-    grains = []
-    labels = set()
+    if isinstance(query, exp.Select) and not _aggregates(query):
+        return _passthrough_grain(source, query)
+    branches = _branches(query)
+    if not branches:
+        return None
+    names = _output_names(branches[0])
+    if names is None or "period_label" not in names:
+        return None
+    grains = set()
+    labels = []
     for branch in branches:
-        if not isinstance(branch, exp.Select) or not branch.find(exp.AggFunc):
-            return None
-        names = _output_names(branch)
-        if names is None or "period_label" not in names:
+        if _output_names(branch) != names:
             return None
         label = branch.expressions[names.index("period_label")].unalias()
-        if (
-            not isinstance(label, exp.Literal)
-            or not label.is_string
-            or label.this in labels
-        ):
+        if not isinstance(label, exp.Literal) or not label.is_string:
             return None
-        labels.add(label.this)
-        keys = {"period_label"}
-        if group := branch.args.get("group"):
-            positions = []
-            for key in group.expressions:
-                if not isinstance(key, exp.Literal) or not key.is_int:
-                    return None
-                positions.append(int(key.this))
-            if len(positions) != len(set(positions)) or not all(
-                1 <= pos <= len(names) for pos in positions
-            ):
-                return None
-            keys.update(names[pos - 1] for pos in positions)
-        grains.append(keys)
-    return grains[0] if all(g == grains[0] for g in grains) else None
+        labels.append(label.this)
+        grains.add(_branch_grain(branch, names))
+    if len(labels) != len(set(labels)) or len(grains) != 1:
+        return None
+    return grains.pop()
 
 
 def _check_joins(select: exp.Select, scope: Scope, catalog: SemanticCatalog) -> None:
@@ -397,6 +484,7 @@ def check_query(query: CompiledQuery, catalog: SemanticCatalog) -> None:
         # Recursive CTEs are unbounded by construction; LIMIT does not cap work.
         if any(w.args.get("recursive") for w in tree.find_all(exp.With)):
             _reject("NON_SELECT_STATEMENT")
+        _check_shape(tree)
         if tree.find(exp.Star):
             _reject("WILDCARD_FORBIDDEN")
         # Validate relations before functions so table-valued readers produce

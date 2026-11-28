@@ -82,13 +82,16 @@ class Controls:
         bindings: Bindings,
         tables: set[str],
         distinct: str | None = None,
+        ctes: str = "",
     ) -> tuple[int, int]:
         projection = "COUNT(1) AS population"
         columns = ["population"]
         if distinct:
             projection += f", COUNT(DISTINCT {distinct}) AS distinct_keys"
             columns.append("distinct_keys")
-        sql = f"WITH audit AS ({body}) SELECT {', '.join(columns)} FROM audit LIMIT {bindings.limit(1)}"
+        # The gate admits only a top-level WITH, so upstream CTEs precede audit.
+        prefix = f"{ctes}, " if ctes else ""
+        sql = f"WITH {prefix}audit AS ({body}) SELECT {', '.join(columns)} FROM audit LIMIT {bindings.limit(1)}"
         sql = sql.replace("{projection}", projection)
         row = self.run(
             build_query(sql, bindings, tables, columns, 1, self.catalog)
@@ -155,10 +158,11 @@ def _cardinalities(
             offset += count
             grain_sql = ", ".join(["period_label", *plan.dimensions])
             rows, grains = controls.counts(
-                "WITH buckets AS (" + sql + ") SELECT {projection} FROM buckets",
+                "SELECT {projection} FROM buckets",
                 bindings,
                 physical,
                 f"({grain_sql})",
+                ctes=f"buckets AS ({sql})",
             )
             ratios.append(rows / max(grains, 1) if rows else 1.0)
             fact_rows.append(rows)
@@ -184,9 +188,10 @@ def _cardinalities(
                 if cte.alias in {"txn_agg", "sess_agg", "grouped"}
             )
             combined = controls.counts(
-                f"WITH {chain} SELECT {{projection}} FROM grouped",
+                "SELECT {projection} FROM grouped",
                 Bindings(query.params[:offset].copy()),
                 chain_tables,
+                ctes=chain,
             )[0]
             if combined < max(fact_rows, default=0):
                 audit.warn(
