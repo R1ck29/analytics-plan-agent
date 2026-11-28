@@ -1,5 +1,6 @@
 """Persistent offline analysis workflow with explicit execution approval."""
 
+import json
 import re
 from datetime import date
 from pathlib import Path
@@ -22,12 +23,17 @@ from ..domain.models import (
 )
 from ..execution.approval import issue
 from ..execution.duckdb_executor import DuckDBExecutor
+from ..execution.inspector import DataInspectorProtocol
+from ..llm.base import RawSqlPlannerInput, RawSqlPlannerProtocol
 from ..observability.events import record
 from ..planning.preflight import preflight
 from ..planning.service import get_planner, plan_question
 from ..semantic.catalog import SemanticCatalog
 from ..sql.compiler import compile_query
-from ..sql.safety import check_query
+from ..sql.exemplars import ExemplarStore
+from ..sql.fingerprint import fingerprint
+from ..sql.gate_models import GateMode, GateRejection
+from ..sql.safety import build_raw_query, check_query, check_query_static
 
 
 class Manifest(BaseModel):
@@ -136,6 +142,73 @@ class Workflow:
         state.artifact = a.model_copy(update=changes)
         return self._save(state)
 
+    def plan_raw_sql(
+        self,
+        question: str,
+        raw_planner: RawSqlPlannerProtocol,
+        *,
+        as_of_date: date = date(2026, 6, 30),
+        locale: Literal["en", "ja"] = "en",
+        exemplars: ExemplarStore | None = None,
+        inspector: DataInspectorProtocol | None = None,
+    ) -> AnalysisArtifact:
+        """Gate a planner-authored SQL draft (L1+L2+L4) before human approval.
+
+        Without an inspector this makes zero database calls.
+        """
+        start = monotonic()
+        code = None
+        try:
+            question = preflight(question)
+        except AnalysisError as err:
+            question, code = "[redacted]", err.code
+        art = AnalysisArtifact(
+            request=AnalysisRequest(
+                question=question, locale=locale, as_of_date=as_of_date
+            ),
+            run_id=uuid4().hex,
+            status="rejected" if code else "planning",
+            error_code=code,
+            planner_id=raw_planner.planner_id,
+        )
+        if code:
+            return self._save(Manifest(artifact=art))
+        changes: dict = {}
+        try:
+            store = exemplars or ExemplarStore.load(
+                resource("configs/exemplars"), self.catalog
+            )
+            repairs: list[GateRejection] = []
+            for attempt in range(2):
+                draft = raw_planner.generate_sql(
+                    RawSqlPlannerInput(
+                        sanitized_question=question,
+                        locale=locale,
+                        as_of_date=as_of_date,
+                        schema_context_json=_schema_context(self.catalog),
+                        exemplars=store.select(question),
+                        repair_errors=repairs,
+                    ),
+                    inspector,
+                ).draft
+                try:
+                    query = build_raw_query(draft, self.catalog)
+                    break
+                except AnalysisError as err:
+                    if err.rejection is None or attempt:
+                        raise
+                    repairs = [err.rejection]
+            changes.update(query=query, status="awaiting_approval")
+        except AnalysisError as err:
+            changes.update(
+                status="failed", error_code=err.code, gate_rejection=err.rejection
+            )
+        changes.update(
+            db_calls=inspector.calls_used if inspector else 0,
+            elapsed_ms=int((monotonic() - start) * 1000),
+        )
+        return self._save(Manifest(artifact=art.model_copy(update=changes)))
+
     def clarify(self, run_id: str, answer: str) -> AnalysisArtifact:
         state = self._load(run_id)
         a = state.artifact
@@ -174,7 +247,11 @@ class Workflow:
     def execute(self, run_id: str) -> AnalysisArtifact:
         state = self._load(run_id)
         a = state.artifact
-        if a.status != "approved" or not a.query or not a.plan:
+        if a.status != "approved" or not a.query:
+            raise AnalysisError("APPROVAL_REQUIRED")
+        if a.query.origin == "raw_sql":
+            return self._execute_raw(state)
+        if not a.plan:
             raise AnalysisError("APPROVAL_REQUIRED")
         # Regenerate from the validated plan and current catalog before consuming approval.
         query = compile_query(a.plan, self.catalog)
@@ -241,3 +318,94 @@ class Workflow:
         )
         state.artifact = a.model_copy(update=changes)
         return self._save(state)
+
+    def _execute_raw(self, state: Manifest) -> AnalysisArtifact:
+        a = state.artifact
+        query = a.query
+        assert query is not None
+        # Re-gate the persisted SQL and its binding before consuming approval.
+        try:
+            check_query_static(query, self.catalog, mode=GateMode.RAW_SQL)
+        except AnalysisError:
+            raise AnalysisError("APPROVAL_REQUIRED") from None
+        if (
+            fingerprint(query.sql_template, query.params, self.catalog.version)
+            != query.query_fingerprint
+        ):
+            raise AnalysisError("APPROVAL_REQUIRED")
+        start = monotonic()
+        executor = DuckDBExecutor(self.db, self.catalog)
+        changes: dict = {}
+        try:
+            with executor.approved(self._directory(a.run_id), a.run_id, query):
+                raw = executor.run(query)
+                report = executor.verify(None, query, raw)
+                changes["verification"] = report
+                if not report.passed:
+                    raise AnalysisError(
+                        next(c.details for c in report.checks if not c.passed)
+                    )
+            changes.update(
+                result=raw,
+                status="succeeded",
+                deterministic_summary=(
+                    f"The approved SQL returned {raw.row_count} aggregate rows "
+                    "and passed runtime verification."
+                ),
+                warnings=[
+                    *report.warnings,
+                    QueryWarning(
+                        code="RAW_SQL_SEMANTICS_UNVERIFIED",
+                        message="Business definitions in planner-written SQL rely on review.",
+                    ),
+                    QueryWarning(
+                        code="SYNTHETIC_DATA_NOTICE",
+                        message="All payment activity in this dataset is fictional.",
+                    ),
+                ],
+            )
+        except AnalysisError as err:
+            if err.code == "APPROVAL_REQUIRED":
+                raise
+            changes.update(
+                status="failed",
+                error_code=err.code,
+                gate_rejection=err.rejection,
+                result=None,
+            )
+        changes.update(
+            db_calls=executor.db_calls, elapsed_ms=int((monotonic() - start) * 1000)
+        )
+        state.artifact = a.model_copy(update=changes)
+        return self._save(state)
+
+
+def _schema_context(catalog: SemanticCatalog) -> str:
+    """Catalog-only grounding for SQL authors; reading it opens no database."""
+    raw = catalog.raw
+    policy = raw["policies"]
+    return json.dumps(
+        {
+            "tables": {
+                name: {
+                    "role": table["role"],
+                    "date_column": table.get("date_column"),
+                    "column_types": table["column_types"],
+                }
+                for name, table in raw["tables"].items()
+            },
+            "allowed_joins": raw["allowed_joins"],
+            "forbidden_output_columns": raw["forbidden_output_columns"],
+            "policies": {
+                key: policy[key]
+                for key in (
+                    "earliest_date",
+                    "latest_date",
+                    "max_lookback_days",
+                    "max_result_rows",
+                    "min_group_users",
+                )
+            },
+        },
+        sort_keys=True,
+    )

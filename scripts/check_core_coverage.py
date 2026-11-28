@@ -8,6 +8,12 @@ CORE = (
     "domain/models.py",
     "planning/validator.py",
     "sql/safety.py",
+    "sql/gate_models.py",
+    "sql/gate_l1.py",
+    "sql/gate_l2.py",
+    "sql/gate_l3.py",
+    "sql/exemplars.py",
+    "execution/inspector.py",
     "analysis/verifier.py",
 )
 

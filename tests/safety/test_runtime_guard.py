@@ -338,3 +338,27 @@ def test_probe_bindings_follow_tokenized_slots(
     )
     report = check_query_runtime(query, catalog, db)
     assert report.passed and report.probes_executed == 3
+
+
+@pytest.mark.parametrize("cap", ["max_cte_joins", "max_runtime_probes"])
+def test_static_gate_caps_join_complexity(catalog: SemanticCatalog, cap: str) -> None:
+    raw = copy.deepcopy(catalog.raw)
+    raw["policies"][cap] = 0
+    with pytest.raises(AnalysisError) as err:
+        _raw(RAW_JOIN, SemanticCatalog(raw))
+    assert err.value.details == "QUERY_TOO_COMPLEX"
+
+
+def test_unexpected_grain_analysis_error_is_denied_by_default(
+    catalog: SemanticCatalog, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from analytics_plan_agent.sql import safety
+
+    def broken(*_: object) -> None:
+        raise KeyError("unexpected")
+
+    monkeypatch.setattr(safety, "analyze_grains", broken)
+    with pytest.raises(AnalysisError) as err:
+        _raw(RAW_JOIN, catalog)
+    assert err.value.details == "UNCLASSIFIABLE_GRAIN"
+    assert err.value.rejection and err.value.rejection.layer == "L4"

@@ -1,0 +1,40 @@
+{
+  "columns": [
+    "region",
+    "payment_method",
+    "attempts",
+    "approved",
+    "approval_rate"
+  ],
+  "rows": [
+    {
+      "region": "cross_border",
+      "payment_method": "card",
+      "attempts": 291,
+      "approved": 197,
+      "approval_rate": 0.6769759450171822
+    },
+    {
+      "region": "domestic",
+      "payment_method": "bank_transfer",
+      "attempts": 204,
+      "approved": 187,
+      "approval_rate": 0.9166666666666666
+    },
+    {
+      "region": "domestic",
+      "payment_method": "card",
+      "attempts": 713,
+      "approved": 652,
+      "approval_rate": 0.9144460028050491
+    },
+    {
+      "region": "domestic",
+      "payment_method": "wallet",
+      "attempts": 444,
+      "approved": 407,
+      "approval_rate": 0.9166666666666666
+    }
+  ],
+  "comparisons": []
+}

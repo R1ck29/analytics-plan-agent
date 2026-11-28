@@ -120,15 +120,18 @@ def test_init_and_doctor(tmp_path: Path) -> None:
 
 def test_golden_scorecard_and_failed_gate(tmp_path: Path) -> None:
     summary = tmp_path / "scores.json"
-    assert "Overall: 30/30" in invoke("eval", "--out", str(summary))
+    assert "Overall: 40/40" in invoke("eval", "--out", str(summary))
     score = json.loads(summary.read_text(encoding="utf-8"))
     assert score["plan_fields"] == {"matched": 144, "total": 144}
     for group, n in (
         ("clarification", 4),
         ("unsupported_refusal", 4),
         ("safety_adversarial", 6),
+        ("raw_sql_safety", 6),
     ):
         assert score["slices"][group] == {"passed": n, "total": n, "db_calls": 0}
+    raw = score["slices"]["raw_sql_numeric"]
+    assert (raw["passed"], raw["total"]) == (4, 4) and raw["db_calls"] > 0
     case = json.loads(
         resource("data/evals/cases.jsonl").read_text(encoding="utf-8").splitlines()[0]
     )

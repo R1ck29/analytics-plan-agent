@@ -1,0 +1,70 @@
+{
+  "columns": [
+    "merchant_category",
+    "gross_volume",
+    "avg_order_value"
+  ],
+  "rows": [
+    {
+      "merchant_category": "UNKNOWN",
+      "gross_volume": "4595.07",
+      "avg_order_value": "62.09554054054054054054054054"
+    },
+    {
+      "merchant_category": "digital_goods",
+      "gross_volume": "23846.38",
+      "avg_order_value": "63.25299734748010610079575597"
+    },
+    {
+      "merchant_category": "dining",
+      "gross_volume": "22538.65",
+      "avg_order_value": "63.84886685552407932011331445"
+    },
+    {
+      "merchant_category": "electronics",
+      "gross_volume": "27512.33",
+      "avg_order_value": "73.17109042553191489361702128"
+    },
+    {
+      "merchant_category": "entertainment",
+      "gross_volume": "24533.22",
+      "avg_order_value": "61.48676691729323308270676692"
+    },
+    {
+      "merchant_category": "grocery",
+      "gross_volume": "22471.13",
+      "avg_order_value": "62.24689750692520775623268698"
+    },
+    {
+      "merchant_category": "healthcare",
+      "gross_volume": "25619.46",
+      "avg_order_value": "65.69092307692307692307692308"
+    },
+    {
+      "merchant_category": "retail",
+      "gross_volume": "23838.34",
+      "avg_order_value": "70.73691394658753709198813056"
+    },
+    {
+      "merchant_category": "subscriptions",
+      "gross_volume": "24556.57",
+      "avg_order_value": "62.48491094147582697201017812"
+    },
+    {
+      "merchant_category": "transport",
+      "gross_volume": "23553.44",
+      "avg_order_value": "61.49723237597911227154046997"
+    },
+    {
+      "merchant_category": "travel",
+      "gross_volume": "29841.61",
+      "avg_order_value": "74.04866004962779156327543424"
+    },
+    {
+      "merchant_category": "utilities",
+      "gross_volume": "23119.83",
+      "avg_order_value": "61.32580901856763925729442971"
+    }
+  ],
+  "comparisons": []
+}

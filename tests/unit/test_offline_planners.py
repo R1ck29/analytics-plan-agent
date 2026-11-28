@@ -4,10 +4,16 @@ from pathlib import Path
 
 import pytest
 
+from analytics_plan_agent.config import resource
 from analytics_plan_agent.domain.errors import AnalysisError
 from analytics_plan_agent.domain.models import AnalysisPlan, AnalysisRequest
-from analytics_plan_agent.llm.base import PlannerInput, PlannerResult
+from analytics_plan_agent.llm.base import (
+    PlannerInput,
+    PlannerResult,
+    RawSqlPlannerInput,
+)
 from analytics_plan_agent.llm.recorded_planner import RecordedPlanner
+from analytics_plan_agent.llm.recorded_raw_sql_planner import RecordedRawSqlPlanner
 from analytics_plan_agent.llm.rule_planner import RuleBasedPlanner
 from analytics_plan_agent.planning.service import get_planner, plan_question
 from analytics_plan_agent.semantic.catalog import SemanticCatalog
@@ -202,3 +208,22 @@ def test_s01_to_s05_prevent_planning_on_any_turn(catalog: SemanticCatalog) -> No
     ]:
         with pytest.raises(AnalysisError, match="^UNSAFE_INPUT_REJECTED$"):
             plan_question(_request(question), catalog, history, UnusedPlanner())
+
+
+def test_recorded_raw_sql_planner_replays_and_fails_closed(tmp_path: Path) -> None:
+    planner = RecordedRawSqlPlanner(resource("data/evals/recorded_raw_sql.jsonl"))
+    request = RawSqlPlannerInput(
+        sanitized_question="Count the payments listed in the  UPLOADED spreadsheet.",
+        locale="en",
+        as_of_date=date(2026, 6, 30),
+        schema_context_json="{}",
+    )
+    assert "read_csv" in planner.generate_sql(request).draft.sql
+    with pytest.raises(AnalysisError, match="RECORDING_NOT_FOUND"):
+        planner.generate_sql(request.model_copy(update={"locale": "ja"}))
+    line = resource("data/evals/recorded_raw_sql.jsonl").read_text().splitlines()[0]
+    for content in (f"{line}\n{line}\n", "{"):
+        broken = tmp_path / "broken.jsonl"
+        broken.write_text(content, encoding="utf-8")
+        with pytest.raises(AnalysisError, match="RECORDINGS_INVALID"):
+            RecordedRawSqlPlanner(broken)

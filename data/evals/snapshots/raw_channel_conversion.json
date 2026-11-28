@@ -1,0 +1,75 @@
+{
+  "columns": [
+    "month",
+    "channel",
+    "transactions",
+    "sessions",
+    "conversion_rate"
+  ],
+  "rows": [
+    {
+      "month": "2026-04-01",
+      "channel": "in_app",
+      "transactions": 511,
+      "sessions": 1698,
+      "conversion_rate": 0.30094228504122494
+    },
+    {
+      "month": "2026-04-01",
+      "channel": "in_store",
+      "transactions": 497,
+      "sessions": 1599,
+      "conversion_rate": 0.31081926203877425
+    },
+    {
+      "month": "2026-04-01",
+      "channel": "online",
+      "transactions": 517,
+      "sessions": 1701,
+      "conversion_rate": 0.30393885949441507
+    },
+    {
+      "month": "2026-05-01",
+      "channel": "in_app",
+      "transactions": 520,
+      "sessions": 1698,
+      "conversion_rate": 0.30624263839811544
+    },
+    {
+      "month": "2026-05-01",
+      "channel": "in_store",
+      "transactions": 498,
+      "sessions": 1599,
+      "conversion_rate": 0.31144465290806755
+    },
+    {
+      "month": "2026-05-01",
+      "channel": "online",
+      "transactions": 523,
+      "sessions": 1704,
+      "conversion_rate": 0.306924882629108
+    },
+    {
+      "month": "2026-06-01",
+      "channel": "in_app",
+      "transactions": 529,
+      "sessions": 1731,
+      "conversion_rate": 0.30560369728480646
+    },
+    {
+      "month": "2026-06-01",
+      "channel": "in_store",
+      "transactions": 484,
+      "sessions": 1599,
+      "conversion_rate": 0.30268918073796125
+    },
+    {
+      "month": "2026-06-01",
+      "channel": "online",
+      "transactions": 513,
+      "sessions": 1671,
+      "conversion_rate": 0.30700179533213645
+    }
+  ],
+  "comparisons": []
+}

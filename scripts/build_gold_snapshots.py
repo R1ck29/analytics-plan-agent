@@ -1,7 +1,7 @@
 """Build reviewed golden fixtures using raw fictional records and Python aggregation.
 
 This reference calculation is independent of the planner, SQL compiler, verifier,
-and comparison engine. Run only when intentionally updating the gold dataset.
+comparison engine, and the recorded raw-SQL drafts. Run only when intentionally updating the gold dataset.
 """
 
 import argparse
@@ -55,7 +55,122 @@ def load_records(db: Path) -> dict[str, list[dict[str, Any]]]:
                     }
                 )
             records[fact] = rows
+        # Every payment attempt, regardless of status, for approval-rate gold.
+        records["attempts"] = [
+            {"day": day, "user": user, "region": region, "payment_method": method,
+             "approved": status == "approved"}
+            for day, user, region, method, status in conn.sql(
+                "SELECT txn_date, user_id, region, payment_method, status "
+                "FROM fact_transactions"
+            ).fetchall()
+        ]  # fmt: skip
         return records
+
+
+def _groups(
+    rows: list[dict], start: date, end: date, key: Any
+) -> dict[tuple, list[dict]]:
+    groups: dict[tuple, list[dict]] = defaultdict(list)
+    for row in rows:
+        if start <= row["day"] < end:
+            groups[key(row)].append(row)
+    # Groups below the distinct-user threshold are suppressed.
+    return {k: v for k, v in groups.items() if len({r["user"] for r in v}) >= 20}
+
+
+Q2_2026 = (date(2026, 4, 1), date(2026, 7, 1))
+Q2_2025 = (date(2025, 4, 1), date(2025, 7, 1))
+
+
+def raw_gateway_approval(records: dict) -> dict:
+    groups = _groups(
+        records["attempts"],
+        date(2025, 11, 1),
+        date(2025, 12, 1),
+        lambda r: (r["region"], r["payment_method"]),
+    )
+    rows = []
+    for (region, method), members in sorted(groups.items()):
+        approved = sum(r["approved"] for r in members)
+        rows.append(
+            {
+                "region": region,
+                "payment_method": method,
+                "attempts": len(members),
+                "approved": approved,
+                "approval_rate": approved / len(members),
+            }
+        )
+    columns = ["region", "payment_method", "attempts", "approved", "approval_rate"]
+    return {"columns": columns, "rows": rows, "comparisons": []}
+
+
+def raw_channel_conversion(records: dict) -> dict:
+    def key(r: dict) -> tuple:
+        return (r["day"].replace(day=1), r["channel"])
+
+    tx = _groups(records["tx"], *Q2_2026, key)
+    visits = _groups(records["visits"], *Q2_2026, key)
+    rows = []
+    for month, channel in sorted(tx.keys() & visits.keys()):
+        t, v = len(tx[month, channel]), len(visits[month, channel])
+        rows.append(
+            {
+                # QueryResult cells hold midnight TIMESTAMP buckets as dates.
+                "month": str(month),
+                "channel": channel,
+                "transactions": t,
+                "sessions": v,
+                "conversion_rate": t / v,
+            }
+        )
+    columns = ["month", "channel", "transactions", "sessions", "conversion_rate"]
+    return {"columns": columns, "rows": rows, "comparisons": []}
+
+
+def _volume_by_category(records: dict, period: tuple[date, date]) -> dict:
+    groups = _groups(records["tx"], *period, lambda r: (r["merchant_category"],))
+    return {
+        k[0]: (sum((r["amount"] for r in v), Decimal(0)), len(v))
+        for k, v in groups.items()
+    }
+
+
+def raw_dim_category_aov(records: dict) -> dict:
+    rows = [
+        {
+            "merchant_category": category,
+            "gross_volume": volume,
+            "avg_order_value": volume / count,
+        }
+        for category, (volume, count) in sorted(
+            _volume_by_category(records, Q2_2026).items()
+        )
+    ]
+    columns = ["merchant_category", "gross_volume", "avg_order_value"]
+    return {"columns": columns, "rows": rows, "comparisons": []}
+
+
+def raw_yoy_top_categories(records: dict) -> dict:
+    current = _volume_by_category(records, Q2_2026)
+    reference = _volume_by_category(records, Q2_2025)
+    top = sorted(current, key=lambda c: (-current[c][0], c))[:5]
+    rows = [
+        {"period_label": label, "merchant_category": c, "gross_volume": values[c][0]}
+        for c in sorted(top)
+        for label, values in (("current", current), ("reference", reference))
+        if c in values
+    ]
+    columns = ["period_label", "merchant_category", "gross_volume"]
+    return {"columns": columns, "rows": rows, "comparisons": []}
+
+
+RAW_SNAPSHOTS = {
+    "raw_gateway_approval": raw_gateway_approval,
+    "raw_channel_conversion": raw_channel_conversion,
+    "raw_dim_category_aov": raw_dim_category_aov,
+    "raw_yoy_top_categories": raw_yoy_top_categories,
+}
 
 
 def aggregate(records: list[dict], plan: dict, period: dict) -> dict[tuple, Population]:
@@ -174,9 +289,12 @@ def main() -> None:
     records = load_records(args.db)
     for line in Path("data/evals/cases.jsonl").read_text(encoding="utf-8").splitlines():
         case = json.loads(line)
-        if case["category"] != "numeric_match":
+        if case["category"] == "raw_sql_numeric":
+            expected = RAW_SNAPSHOTS[case["id"]](records)
+        elif case["category"] == "numeric_match":
+            expected = snapshot(records, case["expected_plan"])
+        else:
             continue
-        expected = snapshot(records, case["expected_plan"])
         target = Path(case["expected_result_snapshot"])
         contents = (
             json.dumps(expected, default=str, indent=2, ensure_ascii=False) + "\n"
