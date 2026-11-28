@@ -12,6 +12,7 @@ from .gate_l1 import cte_definitions
 from .gate_models import (
     ColumnType,
     CteJoinPlan,
+    DuckDBType,
     GateLayer,
     GrainKey,
     TypedGrain,
@@ -181,13 +182,62 @@ def _group_key(
     return None
 
 
+_NUMERIC = frozenset(
+    [
+        DuckDBType.INTEGER,
+        DuckDBType.BIGINT,
+        DuckDBType.HUGEINT,
+        DuckDBType.DOUBLE,
+        DuckDBType.FLOAT,
+        DuckDBType.DECIMAL,
+    ]
+)
+
+
+def _operand_type(expr: exp.Expression, sources: _Bindings) -> ColumnType | None:
+    """Type a division operand, including the literals and NULLIF guards it uses."""
+    if isinstance(expr, exp.Paren):
+        return _operand_type(expr.this, sources)
+    if isinstance(expr, exp.Literal) and expr.is_int and int(expr.this) < 2**31:
+        return ColumnType.parse("INTEGER")
+    if (
+        isinstance(expr, exp.Nullif)
+        and isinstance(guard := expr.expression, exp.Literal)
+        and guard.is_int
+    ):
+        return _operand_type(expr.this, sources)
+    return _output_type(expr, sources)
+
+
+def _quotient_type(
+    left: ColumnType | None, right: ColumnType | None
+) -> ColumnType | None:
+    """DuckDB's ``/`` type: FLOAT unless a DOUBLE is involved, else DOUBLE.
+
+    Unknown or non-numeric operands leave the quotient unclassified rather than
+    guessed; L2 then refuses to compare it across a join or UNION.
+    """
+    if left is None or right is None or not {left.kind, right.kind} <= _NUMERIC:
+        return None
+    kinds = {left.kind, right.kind}
+    single = DuckDBType.FLOAT in kinds and DuckDBType.DOUBLE not in kinds
+    return ColumnType.parse("FLOAT" if single else "DOUBLE")
+
+
 def _output_type(expr: exp.Expression, sources: _Bindings) -> ColumnType | None:
     if isinstance(expr, exp.Column) and (alias := _resolve(expr, sources)) is not None:
         return sources[alias].schema[expr.name.casefold()]
     if isinstance(expr, exp.Count):
         return ColumnType.parse("BIGINT")
-    if isinstance(expr, (exp.Avg, exp.Div)):
-        return ColumnType.parse("DOUBLE")
+    if isinstance(expr, exp.Div):
+        return _quotient_type(
+            _operand_type(expr.this, sources), _operand_type(expr.expression, sources)
+        )
+    if isinstance(expr, exp.Avg):
+        # AVG(TIMESTAMP) is a TIMESTAMP; only numeric inputs average to DOUBLE.
+        value_type = _output_type(expr.this, sources)
+        numeric = value_type is not None and value_type.kind in _NUMERIC
+        return ColumnType.parse("DOUBLE") if numeric else None
     if isinstance(expr, (exp.Min, exp.Max)):
         return _output_type(expr.this, sources)
     if isinstance(expr, exp.Cast):

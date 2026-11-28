@@ -6,17 +6,19 @@ static gate before its fix.
 """
 
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from datetime import date
 from typing import Literal
 
+import duckdb
 import pytest
+import sqlglot
 
 from analytics_plan_agent.domain.errors import AnalysisError
 from analytics_plan_agent.domain.models import CompiledQuery, SqlParameter
 from analytics_plan_agent.semantic.catalog import SemanticCatalog
-from analytics_plan_agent.sql import gate_l1
-from analytics_plan_agent.sql.gate_models import RawSqlDraft
+from analytics_plan_agent.sql import gate_l1, gate_l2
+from analytics_plan_agent.sql.gate_models import ColumnType, RawSqlDraft
 from analytics_plan_agent.sql.safety import build_raw_query, check_query_static
 
 type Build = Callable[[str], CompiledQuery]
@@ -248,3 +250,96 @@ def test_percent_limit_is_rejected(catalog: SemanticCatalog, cap: str) -> None:
     """SQLGlot folds the percent into a LIMIT flag; the row cap would not hold."""
     sql = _SLOT.format(call="f.channel").replace("LIMIT 10", f"LIMIT {cap}")
     assert rejection(raw(sql), catalog) == L1_PARSE
+
+
+# MINOR 1, verbatim: FLOAT / FLOAT is a FLOAT in DuckDB, so the UNION casts
+# one branch implicitly while L2 had typed both quotients as DOUBLE.
+MINOR_1 = """WITH u AS (
+  SELECT 'p1' AS tag, f.channel AS ch, CAST(COUNT(1) AS FLOAT) / CAST(1 AS FLOAT) AS r
+  FROM fact_transactions AS f
+  WHERE f.txn_date >= DATE '2026-04-01' AND f.txn_date < DATE '2026-07-01'
+  GROUP BY 2 HAVING COUNT(DISTINCT f.user_id) >= 20
+  UNION ALL
+  SELECT 'p2' AS tag, s.channel AS ch, CAST(COUNT(1) AS DOUBLE) / CAST(1 AS DOUBLE) AS r
+  FROM fact_sessions AS s
+  WHERE s.session_date >= DATE '2026-04-01' AND s.session_date < DATE '2026-07-01'
+  GROUP BY 2 HAVING COUNT(DISTINCT s.user_id) >= 20
+), b AS (
+  SELECT 'p1' AS tag, s.channel AS ch, COUNT(1) AS m
+  FROM fact_sessions AS s
+  WHERE s.session_date >= DATE '2026-04-01' AND s.session_date < DATE '2026-07-01'
+  GROUP BY 2 HAVING COUNT(DISTINCT s.user_id) >= 20
+)
+SELECT u.tag, u.ch, u.r, b.m FROM u INNER JOIN b ON u.tag = b.tag AND u.ch = b.ch LIMIT 10"""
+
+
+@BUILDS
+def test_minor1_float_quotient_union_is_rejected(
+    catalog: SemanticCatalog, build: Build
+) -> None:
+    assert rejection(build(MINOR_1), catalog) == ("UNION_TYPE_MISMATCH", "L2")
+
+
+def test_minor1_average_of_timestamps_is_unclassifiable(
+    catalog: SemanticCatalog,
+) -> None:
+    """AVG(TIMESTAMP) is a TIMESTAMP, so no static DOUBLE may be assumed."""
+    sql = MINOR_1.replace(
+        "CAST(COUNT(1) AS FLOAT) / CAST(1 AS FLOAT)",
+        "AVG(CAST(f.txn_date AS TIMESTAMP))",
+    ).replace(
+        "CAST(COUNT(1) AS DOUBLE) / CAST(1 AS DOUBLE)",
+        "AVG(CAST(s.session_date AS TIMESTAMP))",
+    )
+    assert rejection(raw(sql), catalog) == ("UNCLASSIFIABLE_GRAIN", "L4")
+
+
+_TYPES = [
+    "INTEGER",
+    "BIGINT",
+    "HUGEINT",
+    "DOUBLE",
+    "FLOAT",
+    "DECIMAL(12,2)",
+    "DECIMAL(38,2)",
+    "VARCHAR",
+    "BOOLEAN",
+    "DATE",
+    "TIMESTAMP",
+]
+_CASTS = [
+    "INT", "INT4", "INT8", "INT64", "INT128", "LONG", "SIGNED", "FLOAT4",
+    "FLOAT8", "REAL", "DOUBLE PRECISION", "NUMERIC", "DECIMAL", "DECIMAL(10,2)",
+    "TEXT", "STRING", "CHAR", "BPCHAR", "VARCHAR(10)", "BOOL", "LOGICAL",
+    "DATETIME", "TIMESTAMP_US", "TIMESTAMP_S", "TIMESTAMPTZ", "SMALLINT",
+    "UBIGINT", "DECIMAL(10)", "FLOAT(30)",
+]  # fmt: skip
+
+
+def _expressions() -> Iterator[str]:
+    yield from ("x / y", "x / NULLIF(y, 0)", "(x) / 2", "AVG(x)", "SUM(x)")
+    yield from ("COALESCE(SUM(x), 0)", "MIN(x)", "MAX(x)", "COUNT(x)")
+    yield from (f"CAST(x AS {target})" for target in _TYPES + _CASTS)
+
+
+def test_static_output_types_match_duckdb() -> None:
+    """Each type L2 assigns is DuckDB's bound type; the rest stay unknown."""
+    con = duckdb.connect()
+    checked = 0
+    for left in _TYPES:
+        for right in _TYPES:
+            con.execute(f"CREATE OR REPLACE TABLE t (x {left}, y {right})")
+            schema = {"x": ColumnType.parse(left), "y": ColumnType.parse(right)}
+            sources = {"t": gate_l2._Binding(schema, None)}
+            for sql in _expressions():
+                tree = sqlglot.parse_one(f"SELECT {sql} FROM t", read="duckdb")
+                static = gate_l2._output_type(tree.expressions[0], sources)
+                if static is None:
+                    continue
+                try:
+                    bound = con.execute(f"DESCRIBE SELECT {sql} FROM t").fetchall()
+                except duckdb.Error:
+                    pytest.fail(f"{sql} on ({left}, {right}) typed {static.raw}")
+                assert static.raw == bound[0][1], (sql, left, right)
+                checked += 1
+    assert checked > 500
