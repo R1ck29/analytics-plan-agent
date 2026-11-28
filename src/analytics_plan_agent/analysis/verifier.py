@@ -28,6 +28,7 @@ from ..sql.compiler import (
     compile_query,
     periods,
 )
+from ..sql.fingerprint import fingerprint
 from ..sql.gate_models import RuntimeGuardReport, StaticGateReport
 from ..sql.safety import check_query
 
@@ -164,12 +165,18 @@ def verify_raw_sql(
     runtime_guard: RuntimeGuardReport,
 ) -> VerificationReport:
     audit = Audit()
-    check_query(query, catalog)
+    static = check_query(query, catalog)
     _record_guard(runtime_guard, audit)
     forbidden = {c.casefold() for c in catalog.raw["forbidden_output_columns"]}
     columns = [c.casefold() for c in result.columns]
+    # The manifest records static projection labels. The cursor must match
+    # the names independently bound by DESCRIBE on the approved snapshot.
     valid = (
-        result.columns == query.output_columns
+        query.output_columns == static.output_columns
+        and runtime_guard.query_fingerprint
+        == fingerprint(query.sql_template, query.params, catalog.version)
+        and tuple(result.columns) == runtime_guard.output_columns
+        and len(result.columns) == len(query.output_columns)
         and len(columns) == len(set(columns))
         and not forbidden.intersection(columns)
         and 0

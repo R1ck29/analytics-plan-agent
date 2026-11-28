@@ -151,6 +151,9 @@ class RuntimeGuardReport(StrictModel):
     passed: bool
     describe_checked: bool
     explain_checked: bool
+    # Outer column names exactly as DuckDB binds them on the guarded snapshot.
+    output_columns: tuple[str, ...] = Field(default=(), frozen=True)
+    query_fingerprint: str | None = Field(default=None, frozen=True)
     probes_executed: int
     fanout_ratio: float | None = None
     measurements: list[ProbeMeasurement] = Field(default_factory=list)

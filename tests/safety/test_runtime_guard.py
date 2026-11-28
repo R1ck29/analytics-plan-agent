@@ -268,6 +268,78 @@ def test_executor_guard_requires_approval(
         executor.guard(_raw(RAW_JOIN, catalog))
 
 
+@pytest.mark.parametrize(
+    ("sql", "bound_names"),
+    [
+        (
+            (
+                f"SELECT f.channel, COUNT(1) {RAW_TXN} GROUP BY 1 "
+                "HAVING COUNT(DISTINCT f.user_id) >= 20 LIMIT 10"
+            ),
+            ["channel", "count(1)"],
+        ),
+        (
+            (
+                f"WITH a AS (SELECT f.channel AS Channel, COUNT(1) AS n {RAW_TXN} "
+                "GROUP BY 1 HAVING COUNT(DISTINCT f.user_id) >= 20) "
+                "SELECT a.channel, a.n FROM a LIMIT 10"
+            ),
+            ["Channel", "n"],
+        ),
+    ],
+)
+def test_raw_output_contract_uses_snapshot_names(
+    tmp_path: Path,
+    small_db: Path,
+    catalog: SemanticCatalog,
+    sql: str,
+    bound_names: list[str],
+) -> None:
+    query = _raw(sql, catalog)
+    executor = DuckDBExecutor(small_db, catalog)
+    issue(tmp_path, "raw", query)
+    with executor.approved(tmp_path, "raw", query):
+        result = executor.run(query)
+        assert result.columns == bound_names and result.rows
+        assert executor.verify(None, query, result).passed
+        wrong_order = result.model_copy(update={"columns": list(reversed(bound_names))})
+        report = executor.verify(None, query, wrong_order)
+        assert "RESULT_CONTRACT_FAILED" in [c.details for c in report.checks]
+
+
+def test_raw_output_contract_requires_declared_query_columns(
+    catalog: SemanticCatalog, db: duckdb.DuckDBPyConnection
+) -> None:
+    query = _raw(f"SELECT COUNT(1) AS n {RAW_TXN} LIMIT 1", catalog)
+    guard = check_query_runtime(query, catalog, db)
+    assert guard.passed
+    renamed = query.model_copy(update={"output_columns": ["different"]})
+    report = verify_raw_sql(renamed, _result(query, [{"n": 1}]), catalog, guard)
+    assert "RESULT_CONTRACT_FAILED" in [c.details for c in report.checks]
+
+
+def test_raw_output_contract_requires_guard_for_same_sql(
+    catalog: SemanticCatalog, db: duckdb.DuckDBPyConnection
+) -> None:
+    query = _raw(f"SELECT COUNT(1) AS n {RAW_TXN} LIMIT 1", catalog)
+    other = _raw(f"SELECT COUNT(1) AS m {RAW_TXN} LIMIT 1", catalog)
+    other_guard = check_query_runtime(other, catalog, db)
+    report = verify_raw_sql(query, _result(other, [{"m": 1}]), catalog, other_guard)
+    assert "RESULT_CONTRACT_FAILED" in [c.details for c in report.checks]
+
+
+@pytest.mark.parametrize("described", ["different", "N"])
+def test_runtime_rejects_mismatch_with_stated_alias(
+    catalog: SemanticCatalog, described: str
+) -> None:
+    query = _raw(f"SELECT COUNT(1) AS n {RAW_TXN} LIMIT 1", catalog)
+    conn = MagicMock()
+    conn.execute.return_value.fetchall.return_value = [(described, "BIGINT")]
+    report = check_query_runtime(query, catalog, conn)
+    assert report.rejection and report.rejection.sub_reason == "OUTPUT_NAME_MISMATCH"
+    assert conn.execute.call_count == 1
+
+
 def test_executor_rejects_static_safe_but_runtime_unsafe_sql(
     tmp_path: Path, small_db: Path, catalog: SemanticCatalog
 ) -> None:

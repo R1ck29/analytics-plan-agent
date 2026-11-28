@@ -15,6 +15,7 @@ from ..domain.errors import AnalysisError
 from ..domain.models import CompiledQuery, SqlParameter
 from ..semantic.catalog import SemanticCatalog
 from .compiler import DIM, SESS, TXN
+from .fingerprint import fingerprint
 from .gate_l1 import parse_query
 from .gate_l2 import analyze_grains
 from .gate_models import (
@@ -150,26 +151,43 @@ class SnapshotGuard:
             timer.cancel()
             timer.join()
 
-    def schema(self, sql: str, params: list[SqlParameter], scope: str) -> Schema:
+    def columns(
+        self, sql: str, params: list[SqlParameter], scope: str
+    ) -> list[tuple[str, ColumnType]]:
         rows = self.execute("DESCRIBE " + sql, params)
-        result: Schema = {}
         if not rows:
             _fail("BINDER_ERROR", scope)
+        result = []
         for name, raw, *_ in rows:
-            key = name.casefold()
-            if key in result:
-                _fail("TYPE_DRIFT_DETECTED", scope, "DUPLICATE_CTE_ALIAS")
             try:
-                result[key] = ColumnType.parse(raw)
+                result.append((name, ColumnType.parse(raw)))
             except ValueError:
                 _fail("TYPE_DRIFT_DETECTED", scope)
+        names = [name.casefold() for name, _ in result]
+        if len(set(names)) != len(names):
+            _fail("TYPE_DRIFT_DETECTED", scope, "DUPLICATE_CTE_ALIAS")
         return result
 
-    def describe(self, tree: exp.Select) -> dict[str, Schema]:
-        outer = self.schema(self.query.sql_template, self.query.params, "<root>")
+    def schema(self, sql: str, params: list[SqlParameter], scope: str) -> Schema:
+        return {name.casefold(): t for name, t in self.columns(sql, params, scope)}
+
+    def describe(self, tree: exp.Select) -> tuple[list[str], dict[str, Schema]]:
+        outer = self.columns(self.query.sql_template, self.query.params, "<root>")
         forbidden = {c.casefold() for c in self.catalog.raw["forbidden_output_columns"]}
-        if outer.keys() & forbidden:
+        names = [name for name, _ in outer]
+        if {name.casefold() for name in names} & forbidden:
             _fail("PII_COLUMN_EXPOSED", "<root>")
+        if len(tree.selects) != len(names):
+            _fail("TYPE_DRIFT_DETECTED", "<root>", "OUTPUT_NAME_MISMATCH")
+        # DuckDB generates expression labels and preserves the declared spelling
+        # of a referenced column. An explicit AS supplies the exact output name.
+        for projection, name in zip(tree.selects, names, strict=True):
+            if isinstance(projection, exp.Alias) and projection.alias != name:
+                _fail("TYPE_DRIFT_DETECTED", "<root>", "OUTPUT_NAME_MISMATCH")
+            if isinstance(projection, exp.Column) and (
+                projection.name.casefold() != name.casefold()
+            ):
+                _fail("TYPE_DRIFT_DETECTED", "<root>", "OUTPUT_NAME_MISMATCH")
         schemas = {}
         for i, cte in enumerate(tree.ctes):
             scope = cte.alias.casefold()
@@ -186,7 +204,7 @@ class SnapshotGuard:
                         def_schema.items()
                     ):
                         _fail("UNION_TYPE_MISMATCH", scope)
-        return schemas
+        return names, schemas
 
     def probe(self, body: exp.Expr, ctes: list[exp.CTE], width: int) -> tuple[int, ...]:
         if self.probes >= self.catalog.raw["policies"]["max_runtime_probes"]:
@@ -362,9 +380,10 @@ def check_query_runtime(
     )
     described = explained = False
     rejection = None
+    columns: list[str] = []
     try:
         tree, tables, _, _ = parse_query(query, catalog, GateMode(query.origin))
-        schemas = guard.describe(tree)
+        columns, schemas = guard.describe(tree)
         joins = list(_joins(tree))
         for _, left, join, pairs in joins:
             lhs, rhs = left.name.casefold(), join.this.name.casefold()
@@ -417,6 +436,10 @@ def check_query_runtime(
         passed=rejection is None,
         describe_checked=described,
         explain_checked=explained,
+        output_columns=tuple(columns) if rejection is None else (),
+        query_fingerprint=fingerprint(
+            query.sql_template, query.params, catalog.version
+        ),
         probes_executed=guard.probes,
         measurements=guard.measurements,
         fanout_ratio=ratio,
