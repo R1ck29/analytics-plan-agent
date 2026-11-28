@@ -125,7 +125,9 @@ def _parse(sql: str, params: list[SqlParameter]) -> exp.Select:
     return statements[0]
 
 
-_TRUNC_CALLS = frozenset(["DATE_TRUNC", "DATETRUNC", "TIMESTAMP_TRUNC"])
+# Only spellings whose first argument is the unit. SQLGlot reads others, such
+# as TIMESTAMP_TRUNC, unit-second; their nodes then outnumber the counted calls.
+_TRUNC_CALLS = frozenset(["DATE_TRUNC", "DATETRUNC"])
 
 
 def _check_trunc_units(tokens: list[Token], tree: exp.Select) -> None:
@@ -134,6 +136,11 @@ def _check_trunc_units(tokens: list[Token], tree: exp.Select) -> None:
     SQLGlot maps a bare or quoted identifier unit (``DATE_TRUNC(month, d)``) to
     the same Var it builds for ``'month'``, but DuckDB binds the identifier to a
     column, so the AST alone cannot tell a fixed unit from a per-row one.
+
+    Each counted call parses to exactly one truncation node or fails to parse,
+    and a string first argument always yields a constant unit. With as many
+    nodes as counted calls, equal totals therefore mean no call reached a
+    constant unit from anything but a string literal.
     """
     calls = literal = 0
     for i, token in enumerate(tokens[:-2]):

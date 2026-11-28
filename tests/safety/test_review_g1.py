@@ -117,6 +117,21 @@ MAJOR_1_SIBLINGS = {
     "bare-in-metric": MAJOR_1.replace(
         "COUNT(1) AS cnt FROM a", "MAX(DATE_TRUNC(month, a.dt)) AS cnt FROM a"
     ).replace("DATE_TRUNC(a.month, a.dt) AS m", "DATE_TRUNC('month', a.dt) AS m"),
+    # SQLGlot reads TIMESTAMP_TRUNC unit-second, so its leading string must not
+    # offset an identifier unit elsewhere in a count of literal units.
+    "unit-second-offset": MAJOR_1.replace(
+        "DATE_TRUNC(a.month, a.dt) AS m, COUNT(1) AS cnt",
+        "DATE_TRUNC(month, a.dt) AS m, COUNT(1) AS cnt, "
+        "MAX(TIMESTAMP_TRUNC('2026-04-01', CASE WHEN a.n > 0 THEN 'day' END)) AS z",
+    ),
+    "unit-second-in-where": MAJOR_1.replace(
+        "DATE_TRUNC(a.month, a.dt) AS m, COUNT(1) AS cnt FROM a",
+        "DATE_TRUNC(month, a.dt) AS m, COUNT(1) AS cnt FROM a WHERE "
+        "TIMESTAMP_TRUNC('2026-04-01', CASE WHEN a.n > 0 THEN 'day' END) IS NULL",
+    ),
+    "timestamp-trunc": MAJOR_1.replace(
+        "DATE_TRUNC(a.month, a.dt)", "TIMESTAMP_TRUNC(a.dt, month)"
+    ),
 }
 
 
