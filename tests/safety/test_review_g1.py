@@ -276,3 +276,35 @@ def test_distinct_case_insensitive_aliases_still_plan(catalog: SemanticCatalog) 
     fixed = fixed.replace("ON x.ch = Y.ch", "ON x.ch = Y.ch AND x.rg = Y.rg")
     report = check_query_static(raw(fixed), catalog)
     assert [j.classification for j in report.cte_joins] == ["equal_grain"]
+
+
+# MINOR 2: the review quotes the predicate; it is embedded verbatim.
+MINOR_2_PREDICATE = (
+    "WHERE f.txn_date BETWEEN SYMMETRIC DATE '2026-04-01' AND DATE '2026-05-01'"
+)
+MINOR_2 = (
+    "SELECT f.channel AS channel, COUNT(1) AS n FROM fact_transactions AS f "
+    f"{MINOR_2_PREDICATE} GROUP BY 1 HAVING COUNT(DISTINCT f.user_id) >= 20 LIMIT 10"
+)
+
+
+def test_minor2_between_symmetric_rejected_in_l1(catalog: SemanticCatalog) -> None:
+    assert rejection(raw(MINOR_2), catalog) == ("NON_SELECT_STATEMENT", "L1")
+
+
+def test_minor2_plain_between_still_accepted(catalog: SemanticCatalog) -> None:
+    report = check_query_static(raw(MINOR_2.replace(" SYMMETRIC", "")), catalog)
+    assert report.output_columns == ["channel", "n"]
+
+
+@pytest.mark.parametrize("fn", ["MIN", "MAX"])
+def test_list_returning_min_max_rejected_in_l1(
+    catalog: SemanticCatalog, fn: str
+) -> None:
+    # MIN/MAX(x, n) return the top n values as a LIST, not the scalar L2 types.
+    sql = MINOR_2.replace(" SYMMETRIC", "").replace(
+        "COUNT(1) AS n", f"{fn}(f.amount_usd, 2) AS n"
+    )
+    assert rejection(raw(sql), catalog) == ("NON_SELECT_STATEMENT", "L1")
+    plain = sql.replace(f"{fn}(f.amount_usd, 2)", f"{fn}(f.amount_usd)")
+    assert check_query_static(raw(plain), catalog).output_columns == ["channel", "n"]

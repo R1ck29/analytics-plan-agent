@@ -292,6 +292,13 @@ def _modified(node: exp.Expression, allowed: set[str]) -> bool:
 
 _GROUP_ARGS = {"expressions"}
 _UNION_ARGS = {"this", "expression", "distinct"}
+# Vocabulary nodes whose optional arguments change their meaning without adding
+# a node: BETWEEN SYMMETRIC reorders bounds and MIN/MAX(x, n) return a list.
+_FLAGGED_ARGS: dict[type[exp.Expression], set[str]] = {
+    exp.Between: {"this", "low", "high"},
+    exp.Min: {"this"},
+    exp.Max: {"this"},
+}
 
 
 def _check_shape(tree: exp.Select) -> None:
@@ -310,6 +317,9 @@ def _check_shape(tree: exp.Select) -> None:
             _reject("NON_SELECT_STATEMENT")
     for operation in tree.find_all(exp.SetOperation):
         if type(operation) is not exp.Union or _modified(operation, _UNION_ARGS):
+            _reject("NON_SELECT_STATEMENT")
+    for node in tree.find_all(*_FLAGGED_ARGS):
+        if _modified(node, _FLAGGED_ARGS[type(node)]):
             _reject("NON_SELECT_STATEMENT")
 
 
