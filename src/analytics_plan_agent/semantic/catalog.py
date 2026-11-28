@@ -17,6 +17,9 @@ from analytics_plan_agent.domain.errors import AnalysisError
 from analytics_plan_agent.domain.models import DimensionId, MetricId
 
 
+from ..sql.gate_models import ColumnType
+
+
 def _require(condition: object) -> None:
     if not condition:
         raise ValueError("Invalid catalog definition")
@@ -54,6 +57,9 @@ def _check_config(raw: dict[str, Any]) -> None:
         columns = config["allowed_columns"]
         _require(columns and len(columns) == len(set(columns)))
         _require(all(re.fullmatch(r"[a-z][a-z0-9_]*", col) for col in columns))
+        _require(set(config["column_types"]) == set(columns))
+        for value in config["column_types"].values():
+            ColumnType.parse(value)
         if table in facts:
             _require(
                 config["role"] == "fact"
@@ -135,6 +141,14 @@ def _check_config(raw: dict[str, Any]) -> None:
         "max_result_bytes": 204800,
         "max_top_n": 50,
         "query_timeout_seconds": 60,
+        "max_ctes": 8,
+        "max_cte_joins": 4,
+        "max_runtime_probes": 16,
+        "probe_timeout_seconds": 10,
+        "runtime_guard_timeout_seconds": 30,
+        "runtime_memory_limit_mb": 256,
+        "max_estimated_scan_rows": 5000000,
+        "max_inspection_calls": 10,
     }
     _require(
         all(type(policy[k]) is int and 0 < policy[k] <= v for k, v in caps.items())
@@ -164,6 +178,9 @@ class SemanticCatalog:
                 "CATALOG_INVALID", "Check the semantic configuration."
             ) from error
         return cls(raw)
+
+    def column_type(self, table: str, column: str) -> ColumnType:
+        return ColumnType.parse(self.raw["tables"][table]["column_types"][column])
 
     @property
     def version(self) -> str:

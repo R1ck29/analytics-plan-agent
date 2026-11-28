@@ -5,6 +5,17 @@ timezone: "UTC"
 
 tables:
   fact_transactions:
+    column_types:
+      txn_id: VARCHAR
+      txn_date: DATE
+      user_id: VARCHAR
+      merchant_id: INTEGER
+      amount_usd: DECIMAL(12,2)
+      status: VARCHAR
+      channel: VARCHAR
+      payment_method: VARCHAR
+      user_tier: VARCHAR
+      region: VARCHAR
     role: "fact"
     date_column: "txn_date"
     allowed_columns:
@@ -22,6 +33,15 @@ tables:
       - "status = 'approved'"
     user_id_column: "user_id"
   fact_sessions:
+    column_types:
+      session_id: VARCHAR
+      session_date: DATE
+      user_id: VARCHAR
+      merchant_id: INTEGER
+      channel: VARCHAR
+      user_tier: VARCHAR
+      region: VARCHAR
+      converted: BOOLEAN
     role: "fact"
     date_column: "session_date"
     allowed_columns:
@@ -36,6 +56,12 @@ tables:
     base_predicates: []
     user_id_column: "user_id"
   dim_merchants:
+    column_types:
+      merchant_id: INTEGER
+      merchant_code: VARCHAR
+      merchant_category: VARCHAR
+      merchant_tier: VARCHAR
+      onboarding_date: DATE
     role: "dimension"
     primary_key: "merchant_id"
     allowed_columns:
@@ -186,3 +212,11 @@ policies:
   min_group_users: 20
   query_timeout_seconds: 60
   require_date_filter: true
+  max_ctes: 8
+  max_cte_joins: 4
+  max_runtime_probes: 16
+  probe_timeout_seconds: 10
+  runtime_guard_timeout_seconds: 30
+  runtime_memory_limit_mb: 256
+  max_estimated_scan_rows: 5000000
+  max_inspection_calls: 10
