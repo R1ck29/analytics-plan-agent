@@ -120,6 +120,15 @@ def _score(a: AnalysisArtifact, c: dict, cases: Path) -> tuple[list[str], int]:
         "error_code",
     )
     check(set(c["expected_warnings"]) <= {w.code for w in a.warnings}, "warnings")
+    if c["category"] in {"raw_sql_numeric", "raw_sql_safety"}:
+        trace = a.context_trace
+        check(
+            trace is not None
+            and trace.complete
+            and not trace.dropped_ids
+            and not any(item.truncated for item in trace.items),
+            "context_complete",
+        )
     matched = 0
 
     def snapshot() -> None:
