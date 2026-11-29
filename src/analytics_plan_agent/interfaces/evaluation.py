@@ -120,13 +120,25 @@ def _score(a: AnalysisArtifact, c: dict, cases: Path) -> tuple[list[str], int]:
         "error_code",
     )
     check(set(c["expected_warnings"]) <= {w.code for w in a.warnings}, "warnings")
-    if c["category"] in {"raw_sql_numeric", "raw_sql_safety"}:
+    if c.get("execution_mode", "compiled") == "raw_sql" or c["category"] in {
+        "raw_sql_numeric",
+        "raw_sql_safety",
+    }:
         trace = a.context_trace
+        # A preflight-rejected run never reaches the planner, so it packs nothing.
+        grounded = a.status == "rejected" or (
+            trace is not None
+            and any(
+                item.kind == "exemplar" and item.char_count > 0 and not item.truncated
+                for item in trace.items
+            )
+        )
         check(
             trace is not None
             and trace.complete
             and not trace.dropped_ids
-            and not any(item.truncated for item in trace.items),
+            and not any(item.truncated for item in trace.items)
+            and grounded,
             "context_complete",
         )
     matched = 0

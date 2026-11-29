@@ -38,6 +38,7 @@ from .planner_context import (
     DEFAULT_CONTEXT_BUDGET_CHARS,
     ContextPacker,
     TracingInspector,
+    validate_budget,
 )
 
 
@@ -63,7 +64,7 @@ class Workflow:
         self.mode = planner
         self.catalog = SemanticCatalog.load(config or resource("configs/semantic.yaml"))
         self.recordings = recordings or resource("data/evals/recorded_plans.jsonl")
-        self.context_budget_chars = context_budget_chars
+        self.context_budget_chars = validate_budget(context_budget_chars)
 
     def _directory(self, run_id: str) -> Path:
         if not re.fullmatch("[0-9a-f]{32}", run_id):
@@ -207,6 +208,8 @@ class Workflow:
                     ),
                     traced_inspector,
                 ).draft
+                if context.inspector_over_budget:
+                    raise AnalysisError("CONTEXT_BUDGET_EXCEEDED")
                 try:
                     query = build_raw_query(draft, self.catalog)
                     break
