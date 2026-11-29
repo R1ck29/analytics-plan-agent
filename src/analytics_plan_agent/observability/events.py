@@ -9,7 +9,7 @@ from ..domain.models import AnalysisArtifact
 
 
 def record(directory: Path, artifact: AnalysisArtifact) -> None:
-    data = {
+    data: dict[str, object] = {
         "run_id": artifact.run_id,
         "timestamp": datetime.now(UTC).isoformat(),
         "planner_id": artifact.planner_id,
@@ -27,6 +27,8 @@ def record(directory: Path, artifact: AnalysisArtifact) -> None:
         "elapsed_ms": artifact.elapsed_ms,
         "warning_codes": [w.code for w in artifact.warnings],
     }
+    if artifact.context_trace is not None:
+        data["context_trace"] = artifact.context_trace.model_dump(mode="json")
     with (directory / "events.jsonl").open(
         "a", encoding="utf-8", newline="\n"
     ) as stream:

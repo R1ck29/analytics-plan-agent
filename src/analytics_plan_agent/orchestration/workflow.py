@@ -34,6 +34,12 @@ from ..sql.exemplars import ExemplarStore
 from ..sql.fingerprint import fingerprint
 from ..sql.gate_models import GateMode, GateRejection
 from ..sql.safety import build_raw_query, check_query, check_query_static
+from .planner_context import (
+    DEFAULT_CONTEXT_BUDGET_CHARS,
+    ContextPacker,
+    TracingInspector,
+    validate_budget,
+)
 
 
 class Manifest(BaseModel):
@@ -49,6 +55,8 @@ class Workflow:
         root: Path | None = None,
         config: Path | None = None,
         recordings: Path | None = None,
+        *,
+        context_budget_chars: int = DEFAULT_CONTEXT_BUDGET_CHARS,
     ):
         settings = Settings()
         self.root = root or settings.root
@@ -56,6 +64,7 @@ class Workflow:
         self.mode = planner
         self.catalog = SemanticCatalog.load(config or resource("configs/semantic.yaml"))
         self.recordings = recordings or resource("data/evals/recorded_plans.jsonl")
+        self.context_budget_chars = validate_budget(context_budget_chars)
 
     def _directory(self, run_id: str) -> Path:
         if not re.fullmatch("[0-9a-f]{32}", run_id):
@@ -157,6 +166,7 @@ class Workflow:
         Without an inspector this makes zero database calls.
         """
         start = monotonic()
+        context = ContextPacker(self.context_budget_chars)
         code = None
         try:
             question = preflight(question)
@@ -170,6 +180,7 @@ class Workflow:
             status="rejected" if code else "planning",
             error_code=code,
             planner_id=raw_planner.planner_id,
+            context_trace=context.trace(),
         )
         if code:
             return self._save(Manifest(artifact=art))
@@ -177,6 +188,12 @@ class Workflow:
         try:
             store = exemplars or ExemplarStore.load(
                 resource("configs/exemplars"), self.catalog
+            )
+            # Repairs reuse the same grounding. Inspector deliveries spend the
+            # remaining run budget as the planner requests them.
+            packed = context.pack_exemplars(store.select(question))
+            traced_inspector = (
+                TracingInspector(inspector, context) if inspector is not None else None
             )
             repairs: list[GateRejection] = []
             for attempt in range(2):
@@ -186,11 +203,13 @@ class Workflow:
                         locale=locale,
                         as_of_date=as_of_date,
                         schema_context_json=_schema_context(self.catalog),
-                        exemplars=store.select(question),
+                        exemplars=packed,
                         repair_errors=repairs,
                     ),
-                    inspector,
+                    traced_inspector,
                 ).draft
+                if context.inspector_over_budget:
+                    raise AnalysisError("CONTEXT_BUDGET_EXCEEDED")
                 try:
                     query = build_raw_query(draft, self.catalog)
                     break
@@ -204,7 +223,8 @@ class Workflow:
                 status="failed", error_code=err.code, gate_rejection=err.rejection
             )
         changes.update(
-            db_calls=inspector.calls_used if inspector else 0,
+            context_trace=context.trace(),
+            db_calls=inspector.calls_used if inspector is not None else 0,
             elapsed_ms=int((monotonic() - start) * 1000),
         )
         return self._save(Manifest(artifact=art.model_copy(update=changes)))

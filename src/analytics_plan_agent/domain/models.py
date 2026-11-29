@@ -156,11 +156,26 @@ class ChartSpec(StrictModel):
     vega_lite_spec: dict[str, object] | None = None
 
 
+class PlannerContextItem(StrictModel):
+    kind: Literal["exemplar", "inspector"]
+    id: str
+    char_count: int = Field(ge=0, strict=True)
+    truncated: bool
+
+
+class PlannerContextTrace(StrictModel):
+    budget_chars: int = Field(ge=0, strict=True)
+    items: list[PlannerContextItem]
+    dropped_ids: list[str]
+    complete: bool
+
+
 class AnalysisArtifact(StrictModel):
     run_id: str
     status: str
     error_code: str | None = None
     gate_rejection: GateRejection | None = None
+    context_trace: PlannerContextTrace | None = None
     request: AnalysisRequest
     plan: AnalysisPlan | None = None
     query: CompiledQuery | None = None
