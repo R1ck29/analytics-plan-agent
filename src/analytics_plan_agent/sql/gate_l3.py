@@ -18,7 +18,7 @@ from ..domain.models import CompiledQuery, SqlParameter
 from ..semantic.catalog import SemanticCatalog
 from .compiler import DIM, SESS, TXN
 from .fingerprint import fingerprint
-from .gate_l1 import number_slots, parse_query
+from .gate_l1 import check_join_placement, number_slots, parse_query
 from .gate_l2 import analyze_grains
 from .gate_models import (
     ColumnType,
@@ -440,6 +440,8 @@ class SnapshotGuard:
 def _joins(
     tree: exp.Select,
 ) -> Iterator[tuple[exp.Select, exp.Table, exp.Join, list[tuple[str, str]]]]:
+    # Probe every join DuckDB will run: fail closed on one this loop cannot see.
+    check_join_placement(tree, GateLayer.L3_RUNTIME_GUARD)
     for select in tree.find_all(exp.Select):
         for join in select.args.get("joins", []):
             left = select.args["from_"].this

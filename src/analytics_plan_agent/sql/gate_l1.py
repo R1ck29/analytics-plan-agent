@@ -468,11 +468,29 @@ _GROUP_ARGS = {"expressions"}
 _UNION_ARGS = {"this", "expression", "distinct"}
 # Vocabulary nodes whose optional arguments change their meaning without adding
 # a node: BETWEEN SYMMETRIC reorders bounds and MIN/MAX(x, n) return a list.
+# A Table or Join argument outside these (a join attached to a table, a
+# directed or ASOF-style flag) would hide a relation or change how rows pair.
+# _check_joins reads USING and a join method itself, to report UNSAFE_JOIN.
 _FLAGGED_ARGS: dict[type[exp.Expression], set[str]] = {
     exp.Between: {"this", "low", "high"},
     exp.Min: {"this"},
     exp.Max: {"this"},
+    exp.Join: {"this", "on", "side", "kind", "using", "method"},
+    exp.Table: {"this", "alias", "db", "catalog"},
 }
+
+
+def check_join_placement(tree: exp.Expression, layer: GateLayer) -> None:
+    """Reject any join that is not listed in the joins of its own SELECT.
+
+    Every join analyzer of L1, L2 and L3 reads ``select.args["joins"]``. In
+    DuckDB's FROM-first syntax (``FROM a JOIN b ... SELECT``, ``FROM a, b
+    SELECT``) and in a parenthesized join, SQLGlot attaches the joins to the
+    leading Table instead, where those analyzers would never see them.
+    """
+    for join in tree.find_all(exp.Join):
+        if not isinstance(join.parent, exp.Select) or join.arg_key != "joins":
+            reject("UNSAFE_JOIN", layer=layer, sub_reason="DETACHED_JOIN")
 
 
 def _check_shape(tree: exp.Select) -> None:
@@ -483,6 +501,7 @@ def _check_shape(tree: exp.Select) -> None:
     as GROUP BY ALL, ROLLUP, TOTALS or UNION BY NAME carry their semantics in
     flags rather than in AST nodes, so the node vocabulary alone misses them.
     """
+    check_join_placement(tree, GateLayer.L1_SYNTAX)
     top = tree.args.get("with_")
     if any(w is not top for w in tree.find_all(exp.With)):
         _reject("NON_SELECT_STATEMENT")

@@ -8,7 +8,7 @@ from sqlglot import exp
 
 from ..domain.models import SqlParameter
 from ..semantic.catalog import SemanticCatalog
-from .gate_l1 import cte_definitions
+from .gate_l1 import check_join_placement, cte_definitions
 from .gate_models import (
     ColumnType,
     CteJoinPlan,
@@ -462,6 +462,8 @@ def analyze_grains(
     params: list[SqlParameter],
 ) -> tuple[dict[str, TypedGrain], list[CteJoinPlan]]:
     """Classify only join inputs and their ancestors, in definition order."""
+    # _relations reads only SELECT-attached joins; never classify past others.
+    check_join_placement(tree, GateLayer.L2_STATIC_GRAIN)
     bodies = {
         name: _branches(cte.this)
         for name, cte in cte_definitions(tree, catalog).items()
