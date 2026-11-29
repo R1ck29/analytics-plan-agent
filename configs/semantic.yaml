@@ -1,0 +1,222 @@
+version: "1.0.0"
+dataset_id: "synthetic_payments_v1"
+dialect: "duckdb"
+timezone: "UTC"
+
+tables:
+  fact_transactions:
+    column_types:
+      txn_id: VARCHAR
+      txn_date: DATE
+      user_id: VARCHAR
+      merchant_id: INTEGER
+      amount_usd: DECIMAL(12,2)
+      status: VARCHAR
+      channel: VARCHAR
+      payment_method: VARCHAR
+      user_tier: VARCHAR
+      region: VARCHAR
+    role: "fact"
+    date_column: "txn_date"
+    allowed_columns:
+      - txn_id
+      - txn_date
+      - user_id
+      - merchant_id
+      - amount_usd
+      - status
+      - channel
+      - payment_method
+      - user_tier
+      - region
+    base_predicates:
+      - "status = 'approved'"
+    user_id_column: "user_id"
+  fact_sessions:
+    column_types:
+      session_id: VARCHAR
+      session_date: DATE
+      user_id: VARCHAR
+      merchant_id: INTEGER
+      channel: VARCHAR
+      user_tier: VARCHAR
+      region: VARCHAR
+      converted: BOOLEAN
+    role: "fact"
+    date_column: "session_date"
+    allowed_columns:
+      - session_id
+      - session_date
+      - user_id
+      - merchant_id
+      - channel
+      - user_tier
+      - region
+      - converted
+    base_predicates: []
+    user_id_column: "user_id"
+  dim_merchants:
+    column_types:
+      merchant_id: INTEGER
+      merchant_code: VARCHAR
+      merchant_category: VARCHAR
+      merchant_tier: VARCHAR
+      onboarding_date: DATE
+    role: "dimension"
+    primary_key: "merchant_id"
+    allowed_columns:
+      - merchant_id
+      - merchant_code
+      - merchant_category
+      - merchant_tier
+      - onboarding_date
+
+allowed_joins:
+  - left_table: "fact_transactions"
+    right_table: "dim_merchants"
+    left_key: "merchant_id"
+    right_key: "merchant_id"
+    join_type: "LEFT"
+  - left_table: "fact_sessions"
+    right_table: "dim_merchants"
+    left_key: "merchant_id"
+    right_key: "merchant_id"
+    join_type: "LEFT"
+
+forbidden_output_columns:
+  - user_id
+  - txn_id
+  - session_id
+  - merchant_id
+  - merchant_code
+
+base_metrics:
+  gross_volume:
+    table: "fact_transactions"
+    expression: "SUM(f.amount_usd)"
+    additive: true
+    unit: "currency_usd"
+    format: "currency_usd"
+  transactions:
+    table: "fact_transactions"
+    expression: "COUNT(DISTINCT f.txn_id)"
+    additive: true
+    unit: "count_txn"
+    format: "integer"
+  unique_users:
+    table: "fact_transactions"
+    expression: "COUNT(DISTINCT f.user_id)"
+    additive: false
+    unit: "count_user"
+    format: "integer"
+  sessions:
+    table: "fact_sessions"
+    expression: "COUNT(DISTINCT s.session_id)"
+    additive: true
+    unit: "count_session"
+    format: "integer"
+
+derived_metrics:
+  avg_order_value:
+    numerator: "gross_volume"
+    denominator: "transactions"
+    unit: "currency_usd"
+    format: "currency_usd"
+  spend_per_user:
+    numerator: "gross_volume"
+    denominator: "unique_users"
+    unit: "currency_usd"
+    format: "currency_usd"
+  txns_per_user:
+    numerator: "transactions"
+    denominator: "unique_users"
+    unit: "ratio"
+    format: "decimal_2"
+  conversion_rate:
+    numerator: "transactions"
+    denominator: "sessions"
+    unit: "ratio"
+    format: "percent_2"
+
+dimensions:
+  month:
+    source_table: "fact"
+    expression_template: "DATE_TRUNC('month', {date_col})"
+    type: "date"
+    filterable: false
+  week:
+    source_table: "fact"
+    expression_template: "DATE_TRUNC('week', {date_col})"
+    type: "date"
+    filterable: false
+  channel:
+    source_table: "fact"
+    expression: "channel"
+    type: "enum"
+    filterable: true
+    allowed_values: ["online", "in_store", "in_app"]
+  merchant_category:
+    source_table: "dim_merchants"
+    expression: "COALESCE(d.merchant_category, 'UNKNOWN')"
+    type: "enum"
+    filterable: true
+    allowed_values:
+      - "retail"
+      - "dining"
+      - "grocery"
+      - "travel"
+      - "digital_goods"
+      - "utilities"
+      - "healthcare"
+      - "entertainment"
+      - "electronics"
+      - "transport"
+      - "subscriptions"
+      - "artisan_crafts"
+      - "UNKNOWN"
+  merchant_tier:
+    source_table: "dim_merchants"
+    expression: "d.merchant_tier"
+    type: "enum"
+    filterable: true
+    allowed_values: ["smb", "mid_market", "enterprise"]
+  user_tier:
+    source_table: "fact"
+    expression: "user_tier"
+    type: "enum"
+    filterable: true
+    allowed_values: ["standard", "plus", "premium"]
+  payment_method:
+    source_table: "fact_transactions"
+    expression: "payment_method"
+    type: "enum"
+    filterable: true
+    allowed_values: ["card", "wallet", "bank_transfer"]
+  region:
+    source_table: "fact"
+    expression: "region"
+    type: "enum"
+    filterable: true
+    allowed_values: ["domestic", "cross_border"]
+
+policies:
+  earliest_date: "2024-01-01"
+  latest_date: "2026-06-30"
+  max_lookback_days: 731
+  max_dimensions: 2
+  max_filters: 5
+  max_filter_values: 20
+  max_result_rows: 200
+  max_result_bytes: 204800
+  max_top_n: 50
+  min_group_users: 20
+  query_timeout_seconds: 60
+  require_date_filter: true
+  max_ctes: 8
+  max_cte_joins: 4
+  max_runtime_probes: 16
+  probe_timeout_seconds: 10
+  runtime_guard_timeout_seconds: 30
+  runtime_memory_limit_mb: 256
+  max_estimated_scan_rows: 5000000
+  max_inspection_calls: 10

@@ -1,0 +1,33 @@
+name: Verify
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        python-version: ['3.12']
+    runs-on: ${{ matrix.os }}
+    env:
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - run: uv python install ${{ matrix.python-version }}
+      - run: uv sync --frozen --dev
+      - run: uv run --offline --frozen ruff check .
+      - run: uv run --offline --frozen ruff format --check .
+      - run: uv run --offline --frozen mypy src tests
+      - run: uv run --offline --frozen python scripts/check_repo_hygiene.py
+      - run: uv run --offline --frozen analytics-agent init-db --scale small --seed 20260802 --out data/generated/ci_small.duckdb
+      - run: uv run --offline --frozen pytest --cov=analytics_plan_agent --cov-report=term-missing --cov-fail-under=85
+      - run: uv run --offline --frozen python scripts/check_core_coverage.py
+      - run: uv run --offline --frozen analytics-agent eval --cases data/evals/cases.jsonl --db data/generated/ci_small.duckdb
+      - run: uv run --offline --frozen analytics-agent doctor --db data/generated/ci_small.duckdb

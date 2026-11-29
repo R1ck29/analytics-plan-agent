@@ -1,0 +1,111 @@
+{
+  "columns": [
+    "period_label",
+    "merchant_category",
+    "gross_volume"
+  ],
+  "rows": [
+    {
+      "period_label": "current",
+      "merchant_category": "dining",
+      "gross_volume": "9120.22"
+    },
+    {
+      "period_label": "reference",
+      "merchant_category": "dining",
+      "gross_volume": "6462.46"
+    },
+    {
+      "period_label": "current",
+      "merchant_category": "electronics",
+      "gross_volume": "9538.64"
+    },
+    {
+      "period_label": "reference",
+      "merchant_category": "electronics",
+      "gross_volume": "6781.95"
+    },
+    {
+      "period_label": "current",
+      "merchant_category": "transport",
+      "gross_volume": "9015.55"
+    },
+    {
+      "period_label": "reference",
+      "merchant_category": "transport",
+      "gross_volume": "8990.62"
+    },
+    {
+      "period_label": "current",
+      "merchant_category": "travel",
+      "gross_volume": "10378.61"
+    },
+    {
+      "period_label": "reference",
+      "merchant_category": "travel",
+      "gross_volume": "9716.14"
+    },
+    {
+      "period_label": "current",
+      "merchant_category": "utilities",
+      "gross_volume": "9165.69"
+    },
+    {
+      "period_label": "reference",
+      "merchant_category": "utilities",
+      "gross_volume": "7001.32"
+    }
+  ],
+  "comparisons": [
+    {
+      "dimension_values": {
+        "merchant_category": "dining"
+      },
+      "metric": "gross_volume",
+      "current_value": "9120.22",
+      "reference_value": "6462.46",
+      "absolute_change": "2657.76",
+      "growth_rate": "0.4112613462984683851041244356"
+    },
+    {
+      "dimension_values": {
+        "merchant_category": "electronics"
+      },
+      "metric": "gross_volume",
+      "current_value": "9538.64",
+      "reference_value": "6781.95",
+      "absolute_change": "2756.69",
+      "growth_rate": "0.4064745390337587272097258163"
+    },
+    {
+      "dimension_values": {
+        "merchant_category": "transport"
+      },
+      "metric": "gross_volume",
+      "current_value": "9015.55",
+      "reference_value": "8990.62",
+      "absolute_change": "24.93",
+      "growth_rate": "0.002772889967543951362642398411"
+    },
+    {
+      "dimension_values": {
+        "merchant_category": "travel"
+      },
+      "metric": "gross_volume",
+      "current_value": "10378.61",
+      "reference_value": "9716.14",
+      "absolute_change": "662.47",
+      "growth_rate": "0.06818242635449880302259950968"
+    },
+    {
+      "dimension_values": {
+        "merchant_category": "utilities"
+      },
+      "metric": "gross_volume",
+      "current_value": "9165.69",
+      "reference_value": "7001.32",
+      "absolute_change": "2164.37",
+      "growth_rate": "0.3091374198008375563465175138"
+    }
+  ]
+}

@@ -1,0 +1,21 @@
+{
+  "columns": [
+    "payment_method",
+    "transactions"
+  ],
+  "rows": [
+    {
+      "payment_method": "bank_transfer",
+      "transactions": 379
+    },
+    {
+      "payment_method": "card",
+      "transactions": 1884
+    },
+    {
+      "payment_method": "wallet",
+      "transactions": 850
+    }
+  ],
+  "comparisons": []
+}

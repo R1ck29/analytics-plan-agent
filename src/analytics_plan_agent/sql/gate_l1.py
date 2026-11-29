@@ -1,0 +1,740 @@
+"""Check SQL and its positional bindings independently of compiler metadata."""
+
+import re
+from datetime import date, timedelta
+from decimal import Decimal
+from typing import NoReturn
+
+import sqlglot
+from sqlglot import exp
+from sqlglot.errors import SqlglotError
+from sqlglot.optimizer.scope import Scope, traverse_scope
+from sqlglot.tokens import Token, TokenType
+
+from ..domain.errors import AnalysisError
+from ..domain.models import CompiledQuery, SqlParameter
+from ..semantic.catalog import SemanticCatalog
+from .gate_models import GateLayer, GateMode, reject
+
+# A closed expression vocabulary also excludes side-effecting scalar functions.
+_COMPILED_NODES = frozenset(
+    [
+        "alias",
+        "and",
+        "cast",
+        "coalesce",
+        "column",
+        "count",
+        "cte",
+        "datatype",
+        "distinct",
+        "div",
+        "eq",
+        "from",
+        "greatest",
+        "group",
+        "gte",
+        "having",
+        "identifier",
+        "in",
+        "join",
+        "limit",
+        "literal",
+        "lt",
+        "not",
+        "nullif",
+        "order",
+        "ordered",
+        "paren",
+        "placeholder",
+        "select",
+        "sum",
+        "table",
+        "tablealias",
+        "timestamptrunc",
+        "tuple",
+        "union",
+        "var",
+        "where",
+        "with",
+    ]
+)
+
+
+_RAW_SQL_NODES = _COMPILED_NODES | frozenset(
+    [
+        "add",
+        "sub",
+        "mul",
+        "neg",
+        "avg",
+        "min",
+        "max",
+        "gt",
+        "lte",
+        "neq",
+        "is",
+        "null",
+        "between",
+        "or",
+        "boolean",
+        "case",
+        "if",
+        "round",
+        "least",
+        "extract",
+        "lower",
+        "upper",
+        "datetrunc",
+    ]
+)
+
+
+def _reject(reason: str) -> NoReturn:
+    reject(reason, layer=GateLayer.L1_SYNTAX)
+
+
+def number_slots(sql: str) -> tuple[str, list[Token]]:
+    """Number the positional ``?`` slots ``$1..$k`` in a private copy of ``sql``.
+
+    AST traversal order differs from execution order (notably in WITH ... SELECT
+    ... LIMIT), so every later stage names a slot by its source position. Also
+    returns the tokens of ``sql`` itself.
+    """
+    tokens = sqlglot.Dialect.get_or_raise("duckdb").tokenize(sql)
+    slots = [t for t in tokens if t.token_type == TokenType.PLACEHOLDER]
+    start = 0
+    parts = []
+    for number, token in enumerate(slots):
+        parts.extend([sql[start : token.start], f"${number + 1}"])
+        start = token.end + 1
+    return "".join(parts) + sql[start:], tokens
+
+
+def _parse(sql: str, params: list[SqlParameter]) -> tuple[exp.Select, list[Token]]:
+    if len(sql) > 50000:
+        _reject("PARAM_MISMATCH")
+    if ";" in sql:
+        _reject("MULTI_STATEMENT")
+    if any(marker in sql for marker in ("--", "/*", "#")):
+        _reject("SQL_COMMENT_FORBIDDEN")
+    # DuckDB reads the template as a C string and silently drops text after NUL,
+    # while sqlglot parses past it, so the two would check different statements.
+    if "\x00" in sql:
+        _reject("SQL_COMMENT_FORBIDDEN")
+    if "$" in sql:
+        _reject("PARAM_MISMATCH")
+    numbered, tokens = number_slots(sql)
+    if sum(t.token_type == TokenType.PLACEHOLDER for t in tokens) != len(params):
+        _reject("PARAM_MISMATCH")
+    statements = sqlglot.parse(numbered, read="duckdb")
+    if len(statements) != 1 or not isinstance(statements[0], exp.Select):
+        _reject("NON_SELECT_STATEMENT")
+    return statements[0], tokens
+
+
+# Every function spelling L1 admits, with the top-level argument counts that
+# SQLGlot parses into one node holding all of them. SQLGlot silently drops
+# extra arguments of some spellings (DATE_TRUNC(u, t, x) keeps u and t) and
+# rewrites others into vocabulary nodes (DATE_TO_DATE_STR becomes CAST), so the
+# AST alone cannot show what DuckDB will execute. Any other word before "(" is
+# rejected; the node vocabulary then restricts which of these a mode admits.
+_ANY = range(1, 1 << 16)
+_CALL_ARITY: dict[str, range | tuple[int, ...]] = {
+    "AVG": (1,),
+    "CAST": (1,),
+    "COALESCE": _ANY,
+    "COUNT": (1,),
+    "DATETRUNC": (2,),
+    "DATE_TRUNC": (2,),
+    "EXTRACT": (1,),
+    "GREATEST": _ANY,
+    "IF": (3,),
+    "LEAST": _ANY,
+    "LOWER": (1,),
+    "MAX": (1,),
+    "MIN": (1,),
+    "NULLIF": (2,),
+    "ROUND": (1, 2),
+    "SUM": (1,),
+    "UPPER": (1,),
+}
+# Tokens that open a parenthesized expression, subquery or tuple, not a call.
+_GROUPING = frozenset(
+    [
+        TokenType.ALIAS,
+        TokenType.ALL,
+        TokenType.AND,
+        TokenType.BETWEEN,
+        TokenType.CASE,
+        TokenType.COMMA,
+        TokenType.DASH,
+        TokenType.DISTINCT,
+        TokenType.ELSE,
+        TokenType.EQ,
+        TokenType.FROM,
+        TokenType.GT,
+        TokenType.GTE,
+        TokenType.GROUP_BY,
+        TokenType.HAVING,
+        TokenType.IN,
+        TokenType.IS,
+        TokenType.JOIN,
+        TokenType.LIMIT,
+        TokenType.LT,
+        TokenType.LTE,
+        TokenType.L_PAREN,
+        TokenType.NEQ,
+        TokenType.NOT,
+        TokenType.ON,
+        TokenType.OR,
+        TokenType.ORDER_BY,
+        TokenType.PLUS,
+        TokenType.SELECT,
+        TokenType.SLASH,
+        TokenType.STAR,
+        TokenType.THEN,
+        TokenType.UNION,
+        TokenType.WHEN,
+        TokenType.WHERE,
+    ]
+)
+# Source tokens that carry a name or a value DuckDB reads.
+_LEAF_TOKENS = frozenset(
+    [TokenType.VAR, TokenType.IDENTIFIER, TokenType.STRING, TokenType.NUMBER]
+)
+
+
+def _arguments(tokens: list[Token], open_paren: int) -> int:
+    """Count the top-level arguments of the call whose "(" is at ``open_paren``."""
+    depth = 0
+    commas = 0
+    for i in range(open_paren, len(tokens)):
+        kind = tokens[i].token_type
+        if kind == TokenType.L_PAREN:
+            depth += 1
+        elif kind == TokenType.R_PAREN:
+            depth -= 1
+            if depth == 0:
+                empty = i == open_paren + 1
+                return 0 if empty else commas + 1
+        elif kind == TokenType.COMMA and depth == 1:
+            commas += 1
+    _reject("NON_SELECT_STATEMENT")
+
+
+def _keywords(tokens: list[Token], calls: list[int]) -> set[int]:
+    """Leaf-typed tokens SQLGlot reads as syntax rather than as a name or value.
+
+    The unit of an admitted truncation call (checked by _check_trunc_units),
+    the part of EXTRACT(part FROM x) and the words of NULLS FIRST / NULLS LAST.
+    """
+    keywords = set()
+    for i in calls:
+        name = tokens[i].text.upper()
+        extract = name == "EXTRACT" and tokens[i + 3].token_type == TokenType.FROM
+        if name in _TRUNC_CALLS or extract:
+            keywords.add(i + 2)
+    for i, token in enumerate(tokens[:-1]):
+        following = tokens[i + 1]
+        if token.text.upper() == "NULLS" and following.text.upper() in (
+            "FIRST",
+            "LAST",
+        ):
+            keywords.update((i, i + 1))
+    return keywords
+
+
+def _check_tokens(tokens: list[Token], tree: exp.Select) -> None:
+    """Prove the AST accounts for every call and every name and value of the source.
+
+    L1, L2 and L4 read the AST while DuckDB executes the source text. Each call
+    must be an admitted spelling with an admitted argument count. Each name or
+    literal token must reappear, unchanged, as an AST leaf parsed from that
+    very token, so no argument, operand or name was dropped or rewritten. The
+    AST is parsed from a copy in which the ``?`` slots are numbered ``$1..$k``;
+    ``shift`` maps source offsets to that copy.
+    """
+    calls = []
+    for i, token in enumerate(tokens[:-1]):
+        if tokens[i + 1].token_type != TokenType.L_PAREN:
+            continue
+        if token.token_type in _GROUPING:
+            continue
+        arity = _CALL_ARITY.get(token.text.upper())
+        if (
+            token.token_type != TokenType.VAR
+            or arity is None
+            or _arguments(tokens, i + 1) not in arity
+        ):
+            _reject("NON_SELECT_STATEMENT")
+        calls.append(i)
+    leaves: dict[int, str] = {}
+    for node in tree.find_all(exp.Identifier, exp.Literal):
+        start = node.meta.get("start")
+        if start is None or start in leaves:
+            _reject("NON_SELECT_STATEMENT")
+        leaves[start] = node.this
+    skip = _keywords(tokens, calls).union(calls)
+    texts = {}
+    shift = slots = 0
+    for i, token in enumerate(tokens):
+        texts[token.start + shift] = token.text
+        if token.token_type == TokenType.PLACEHOLDER:
+            slots += 1
+            shift += len(str(slots))  # "?" became "$<slots>"
+        elif (
+            token.token_type in _LEAF_TOKENS
+            and i not in skip
+            and leaves.get(token.start + shift) != token.text
+        ):
+            _reject("NON_SELECT_STATEMENT")
+    # Every leaf the AST holds was read from a source token with the same text,
+    # and every slot is still bound (slots carry no source position).
+    placeholders = {p.name for p in tree.find_all(exp.Placeholder)}
+    if any(texts.get(start) != text for start, text in leaves.items()) or (
+        placeholders != {str(n) for n in range(1, slots + 1)}
+    ):
+        _reject("NON_SELECT_STATEMENT")
+
+
+# Only spellings whose first argument is the unit. SQLGlot reads others, such
+# as TIMESTAMP_TRUNC, unit-second; _check_tokens rejects those spellings.
+_TRUNC_CALLS = frozenset(["DATE_TRUNC", "DATETRUNC"])
+
+
+def _check_trunc_units(tokens: list[Token], tree: exp.Select) -> None:
+    """Prove every truncation unit SQLGlot reports as constant is a string literal.
+
+    SQLGlot maps a bare or quoted identifier unit (``DATE_TRUNC(month, d)``) to
+    the same Var it builds for ``'month'``, but DuckDB binds the identifier to a
+    column, so the AST alone cannot tell a fixed unit from a per-row one.
+
+    _check_tokens admits no other truncation spelling and only two-argument
+    calls, which SQLGlot parses to exactly one truncation node each, and a
+    string first argument always yields a constant unit. With as many nodes as
+    counted calls, equal totals therefore mean no call reached a constant unit
+    from anything but a string literal.
+    """
+    calls = literal = 0
+    for i, token in enumerate(tokens[:-2]):
+        if (
+            token.text.upper() in _TRUNC_CALLS
+            and tokens[i + 1].token_type == TokenType.L_PAREN
+        ):
+            calls += 1
+            literal += (
+                tokens[i + 2].token_type == TokenType.STRING
+                and i + 3 < len(tokens)
+                and tokens[i + 3].token_type == TokenType.COMMA
+            )
+    nodes = list(tree.find_all(exp.TimestampTrunc, exp.DateTrunc))
+    constant = sum(
+        isinstance(u := n.args.get("unit"), exp.Var)
+        or (isinstance(u, exp.Literal) and u.is_string)
+        for n in nodes
+    )
+    if calls != len(nodes) or literal != constant:
+        _reject("NON_SELECT_STATEMENT")
+
+
+def _bound(
+    node: exp.Expression | None, params: list[SqlParameter], source: str
+) -> object:
+    if isinstance(node, exp.Placeholder) and node.name.isdigit():
+        param = params[int(node.name) - 1]
+        if param.source == source:
+            return param.value
+    return None
+
+
+def _and_terms(node: exp.Expression | None) -> list[exp.Expression]:
+    if isinstance(node, exp.And):
+        return _and_terms(node.this) + _and_terms(node.expression)
+    if isinstance(node, exp.Paren):
+        return _and_terms(node.this)
+    return [] if node is None else [node]
+
+
+def _is_column(node: exp.Expression, table_alias: str, name: str) -> bool:
+    return (
+        isinstance(node, exp.Column)
+        and node.name == name
+        and node.table in ("", table_alias)
+    )
+
+
+def _date_value(
+    node: exp.Expression, params: list[SqlParameter], mode: GateMode
+) -> date | None:
+    value = _bound(node, params, "period")
+    if type(value) is date:
+        return value
+    if mode == GateMode.RAW_SQL:
+        if type(node) is exp.Cast and node.to.this == exp.DType.DATE:
+            node = node.this
+        if (
+            isinstance(node, exp.Literal)
+            and node.is_string
+            and re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", node.this)
+        ):
+            try:
+                return date.fromisoformat(node.this)
+            except ValueError:
+                pass
+    return None
+
+
+def _integer(
+    node: exp.Expression, params: list[SqlParameter], source: str, mode: GateMode
+) -> int | None:
+    if mode == GateMode.RAW_SQL and isinstance(node, exp.Literal) and node.is_int:
+        return int(node.this)
+    value = _bound(node, params, source)
+    return value if type(value) is int else None
+
+
+def _check_population(
+    select: exp.Select,
+    alias: str,
+    table: str,
+    catalog: SemanticCatalog,
+    params: list[SqlParameter],
+    mode: GateMode,
+) -> None:
+    definition = catalog.raw["tables"][table]
+    date_column = definition["date_column"]
+    policy = catalog.raw["policies"]
+    where = select.args.get("where")
+    start = end = None
+    for term in _and_terms(where.this if where else None):
+        if not _is_column(term.this, alias, date_column):
+            continue
+        if isinstance(term, exp.Between) and mode == GateMode.RAW_SQL:
+            start = _date_value(term.args["low"], params, mode)
+            last = _date_value(term.args["high"], params, mode)
+            end = last + timedelta(days=1) if last and last < date.max else None
+        elif isinstance(term, (exp.GTE, exp.LT, exp.LTE, exp.EQ)):
+            bound = _date_value(term.expression, params, mode)
+            if isinstance(term, exp.GTE):
+                start = bound
+            elif isinstance(term, exp.LT):
+                end = bound
+            elif mode == GateMode.RAW_SQL:
+                end = bound + timedelta(days=1) if bound and bound < date.max else None
+                if isinstance(term, exp.EQ):
+                    start = bound
+    if not (
+        isinstance(start, date)
+        and isinstance(end, date)
+        and 0 < (end - start).days <= policy["max_lookback_days"]
+        and date.fromisoformat(policy["earliest_date"]) <= start
+        and end <= date.fromisoformat(policy["latest_date"]) + timedelta(days=1)
+    ):
+        _reject("MISSING_DATE_BOUND")
+    if select.args.get("group"):
+        having = select.args.get("having")
+        for condition in _and_terms(having.this if having else None):
+            strict = mode == GateMode.RAW_SQL and isinstance(condition, exp.GT)
+            if not (strict or isinstance(condition, exp.GTE)) or not isinstance(
+                condition.this, exp.Count
+            ):
+                continue
+            distinct = condition.this.this
+            threshold = _integer(condition.expression, params, "policy", mode)
+            if (
+                isinstance(distinct, exp.Distinct)
+                and len(distinct.expressions) == 1
+                and _is_column(
+                    distinct.expressions[0], alias, definition["user_id_column"]
+                )
+                and type(threshold) is int
+                and threshold + int(strict) >= policy["min_group_users"]
+            ):
+                return
+        _reject("MISSING_MIN_GROUP_HAVING")
+
+
+def _modified(node: exp.Expression, allowed: set[str]) -> bool:
+    """Whether a node sets any argument outside the compiler's vocabulary."""
+    return any(
+        value not in (None, False, [])
+        for key, value in node.args.items()
+        if key not in allowed
+    )
+
+
+_GROUP_ARGS = {"expressions"}
+_UNION_ARGS = {"this", "expression", "distinct"}
+# Vocabulary nodes whose optional arguments change their meaning without adding
+# a node: BETWEEN SYMMETRIC reorders bounds and MIN/MAX(x, n) return a list.
+# A Table or Join argument outside these (a join attached to a table, a
+# directed or ASOF-style flag) would hide a relation or change how rows pair.
+# _check_joins reads USING and a join method itself, to report UNSAFE_JOIN.
+_FLAGGED_ARGS: dict[type[exp.Expression], set[str]] = {
+    exp.Between: {"this", "low", "high"},
+    exp.Min: {"this"},
+    exp.Max: {"this"},
+    exp.Join: {"this", "on", "side", "kind", "using", "method"},
+    exp.Table: {"this", "alias", "db", "catalog"},
+}
+
+
+def check_join_placement(tree: exp.Expression, layer: GateLayer) -> None:
+    """Reject any join that is not listed in the joins of its own SELECT.
+
+    Every join analyzer of L1, L2 and L3 reads ``select.args["joins"]``. In
+    DuckDB's FROM-first syntax (``FROM a JOIN b ... SELECT``, ``FROM a, b
+    SELECT``) and in a parenthesized join, SQLGlot attaches the joins to the
+    leading Table instead, where those analyzers would never see them.
+    """
+    for join in tree.find_all(exp.Join):
+        if not isinstance(join.parent, exp.Select) or join.arg_key != "joins":
+            reject("UNSAFE_JOIN", layer=layer, sub_reason="DETACHED_JOIN")
+
+
+def _check_shape(tree: exp.Select) -> None:
+    """Admit only the statement shapes the compiler and its controls emit.
+
+    The only WITH is the statement's own. The only set operation is a
+    plain UNION [ALL]. Modifiers such
+    as GROUP BY ALL, ROLLUP, TOTALS or UNION BY NAME carry their semantics in
+    flags rather than in AST nodes, so the node vocabulary alone misses them.
+    """
+    check_join_placement(tree, GateLayer.L1_SYNTAX)
+    top = tree.args.get("with_")
+    if any(w is not top for w in tree.find_all(exp.With)):
+        _reject("NON_SELECT_STATEMENT")
+    for group in tree.find_all(exp.Group):
+        if _modified(group, _GROUP_ARGS) or not group.expressions:
+            _reject("NON_SELECT_STATEMENT")
+    for operation in tree.find_all(exp.SetOperation):
+        if type(operation) is not exp.Union or _modified(operation, _UNION_ARGS):
+            _reject("NON_SELECT_STATEMENT")
+    for node in tree.find_all(*_FLAGGED_ARGS):
+        if _modified(node, _FLAGGED_ARGS[type(node)]):
+            _reject("NON_SELECT_STATEMENT")
+
+
+def _check_joins(select: exp.Select, scope: Scope, catalog: SemanticCatalog) -> None:
+    for join in select.args.get("joins", []):
+        sources = scope.selected_sources
+        left = select.args["from_"].this.alias_or_name
+        right = join.this.alias_or_name
+        if (
+            len(sources) != 2
+            or left.casefold() == right.casefold()
+            or len(select.args["joins"]) != 1
+            or join.args.get("using")
+            or join.method
+            or join.kind == "CROSS"
+            or not join.args.get("on")
+        ):
+            _reject("UNSAFE_JOIN")
+        keys = []
+        for eq in _and_terms(join.args["on"]):
+            if (
+                not isinstance(eq, exp.EQ)
+                or not isinstance(eq.left, exp.Column)
+                or not isinstance(eq.right, exp.Column)
+            ):
+                _reject("UNSAFE_JOIN")
+            if {eq.left.table, eq.right.table} != {
+                left,
+                right,
+            }:
+                _reject("UNSAFE_JOIN")
+            pair = (eq.left.name, eq.right.name)
+            keys.append(pair if eq.left.table == left else pair[::-1])
+        lhs, rhs = sources[left][1], sources[right][1]
+        if isinstance(lhs, exp.Table) and isinstance(rhs, exp.Table):
+            if not any(
+                join.side == rule["join_type"]
+                and lhs.name == rule["left_table"]
+                and rhs.name == rule["right_table"]
+                and join.kind in ("", "OUTER")
+                and keys == [(rule["left_key"], rule["right_key"])]
+                for rule in catalog.raw["allowed_joins"]
+            ):
+                _reject("UNSAFE_JOIN")
+        elif isinstance(lhs, Scope) and isinstance(rhs, Scope):
+            if not (
+                (join.kind == "INNER" and not join.side)
+                or (join.side == "LEFT" and join.kind in ("", "OUTER"))
+            ):
+                _reject("UNSAFE_JOIN")
+        else:
+            _reject("UNSAFE_JOIN")
+
+
+def _check_scope(
+    scope: Scope,
+    catalog: SemanticCatalog,
+    params: list[SqlParameter],
+    mode: GateMode,
+    tables: set[str],
+) -> int:
+    select = scope.expression
+    if not isinstance(select, exp.Select):
+        return 0
+    # DuckDB identifiers are case-insensitive.
+    forbidden = {name.casefold() for name in catalog.raw["forbidden_output_columns"]}
+    if any(p.alias_or_name.casefold() in forbidden for p in select.expressions):
+        _reject("PII_COLUMN_EXPOSED")
+    # Stated names must be distinct even when this SELECT never feeds a join.
+    # L3 checks the remaining, engine-generated output names after binding.
+    stated = [
+        p.output_name.casefold()
+        for p in select.expressions
+        if isinstance(p, (exp.Alias, exp.Column))
+    ]
+    if len(set(stated)) != len(stated):
+        reject(
+            "UNSAFE_JOIN", layer=GateLayer.L1_SYNTAX, sub_reason="DUPLICATE_CTE_ALIAS"
+        )
+    # Identifiers may only be counted distinctly or used as allowlisted join keys
+    # (verified by _check_joins); predicates, groups and ordering would single out
+    # one user, transaction or merchant.
+    for column in scope.find_all(exp.Column):
+        counted = isinstance(column.parent, exp.Distinct) and isinstance(
+            column.parent.parent, exp.Count
+        )
+        join_key = isinstance(column.find_ancestor(exp.Join, exp.Select), exp.Join)
+        if column.name.casefold() in forbidden and not (counted or join_key):
+            _reject("PII_COLUMN_EXPOSED")
+
+    # DuckDB resolves relation aliases case-insensitively, while SQLGlot keys
+    # scope sources by spelling: x and X would be two sources to SQLGlot but
+    # one ambiguous name to DuckDB and to the casefolded maps of L2 and L3.
+    aliases = [alias.casefold() for alias in scope.selected_sources]
+    if len(set(aliases)) != len(aliases):
+        _reject("UNSAFE_JOIN")
+    columns = {}
+    facts = {}
+    physical = False
+    for alias, (_, source) in scope.selected_sources.items():
+        if isinstance(source, Scope):
+            if not isinstance(source.expression, exp.Query):
+                _reject("UNAPPROVED_RELATION")
+            columns[alias] = {c.casefold() for c in source.expression.named_selects}
+        elif (
+            isinstance(source, exp.Table)
+            and isinstance(source.this, exp.Identifier)
+            and not source.db
+            and not source.catalog
+            and source.name in catalog.raw["tables"]
+        ):
+            config = catalog.raw["tables"][source.name]
+            tables.add(source.name)
+            physical = True
+            columns[alias] = set(config["allowed_columns"])
+            if config["role"] == "fact":
+                facts[alias] = source.name
+        else:
+            _reject("UNAPPROVED_RELATION")
+    _check_joins(select, scope, catalog)
+    for column in scope.find_all(exp.Column):
+        matches = [
+            alias
+            for alias, names in columns.items()
+            if column.table in ("", alias)
+            and (
+                column.name.casefold()
+                if isinstance(scope.selected_sources[alias][1], Scope)
+                else column.name
+            )
+            in names
+        ]
+        if (
+            not matches
+            and not column.table
+            and column.find_ancestor(exp.Group, exp.Order)
+            and column.name.casefold()
+            in {p.alias.casefold() for p in select.expressions}
+        ):
+            continue
+        if len(matches) != 1 or column.db or column.catalog:
+            _reject("UNAPPROVED_COLUMN")
+    if select.args.get("group") and physical and not facts:
+        _reject("MISSING_MIN_GROUP_HAVING")
+    for alias, table in facts.items():
+        _check_population(select, alias, table, catalog, params, mode)
+    # Every physical scan, including a standalone dimension, returns aggregates only.
+    if physical and not any(p.find(exp.AggFunc) for p in select.expressions):
+        _reject("MISSING_MIN_GROUP_HAVING")
+
+    return int(physical and bool(select.args.get("joins")))
+
+
+def cte_definitions(tree: exp.Select, catalog: SemanticCatalog) -> dict[str, exp.CTE]:
+    """Index CTEs in declaration order without shadowing another relation or root."""
+    ctes = tree.ctes
+    if len(ctes) > catalog.raw["policies"]["max_ctes"]:
+        _reject("QUERY_TOO_COMPLEX")
+    definitions = {}
+    for cte in ctes:
+        name = cte.alias.casefold()
+        if name in definitions or name == "<root>" or name in catalog.raw["tables"]:
+            _reject("UNAPPROVED_RELATION")
+        definitions[name] = cte
+    return definitions
+
+
+def parse_query(
+    query: CompiledQuery, catalog: SemanticCatalog, mode: GateMode
+) -> tuple[exp.Select, set[str], int, int]:
+    """Reject unsupported SQL before opening a connection or executing a control."""
+    types = {
+        "date": date,
+        "integer": int,
+        "string": str,
+        "boolean": bool,
+        "decimal": Decimal,
+    }
+    params = query.params
+    if any(
+        not isinstance(p, SqlParameter)
+        or type(p.value) is not types.get(p.kind)
+        or p.source not in {"period", "filter", "policy", "limit"}
+        for p in params
+    ):
+        _reject("PARAM_MISMATCH")
+    try:
+        tree, tokens = _parse(query.sql_template, params)
+        # Recursive CTEs are unbounded by construction; LIMIT does not cap work.
+        if any(w.args.get("recursive") for w in tree.find_all(exp.With)):
+            _reject("NON_SELECT_STATEMENT")
+        _check_shape(tree)
+        if tree.find(exp.Star):
+            _reject("WILDCARD_FORBIDDEN")
+        # Validate relations before functions so table-valued readers produce
+        # the same policy verdict as other unapproved data sources.
+        if any(alias.args.get("columns") for alias in tree.find_all(exp.TableAlias)):
+            _reject("UNAPPROVED_COLUMN")
+        cte_definitions(tree, catalog)
+        tables: set[str] = set()
+        physical_joins = sum(
+            _check_scope(scope, catalog, params, mode, tables)
+            for scope in traverse_scope(tree)
+        )
+        _check_tokens(tokens, tree)
+        _check_trunc_units(tokens, tree)
+        nodes = _RAW_SQL_NODES if mode == GateMode.RAW_SQL else _COMPILED_NODES
+        for limit in tree.find_all(exp.Limit):
+            cap = _integer(limit.expression, params, "limit", mode)
+            if (
+                type(cap) is not int
+                or not 0 < cap <= catalog.raw["policies"]["max_result_rows"]
+            ):
+                _reject("LIMIT_VIOLATION")
+        if not tree.args.get("limit"):
+            _reject("LIMIT_VIOLATION")
+        if any(node.key not in nodes for node in tree.walk()):
+            _reject("NON_SELECT_STATEMENT")
+        outer_cap = _integer(tree.args["limit"].expression, params, "limit", mode)
+        assert outer_cap is not None
+        return tree, tables, physical_joins, outer_cap
+    except AnalysisError:
+        raise
+    except (SqlglotError, RecursionError, KeyError, IndexError, ValueError):
+        _reject("NON_SELECT_STATEMENT")

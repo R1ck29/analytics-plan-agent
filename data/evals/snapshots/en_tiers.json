@@ -1,0 +1,21 @@
+{
+  "columns": [
+    "user_tier",
+    "txns_per_user"
+  ],
+  "rows": [
+    {
+      "user_tier": "plus",
+      "txns_per_user": "1.295081967213114754098360656"
+    },
+    {
+      "user_tier": "premium",
+      "txns_per_user": "1.393364928909952606635071090"
+    },
+    {
+      "user_tier": "standard",
+      "txns_per_user": "1.491861288039631988676574664"
+    }
+  ],
+  "comparisons": []
+}

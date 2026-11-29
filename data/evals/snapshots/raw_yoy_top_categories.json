@@ -1,0 +1,55 @@
+{
+  "columns": [
+    "period_label",
+    "merchant_category",
+    "gross_volume"
+  ],
+  "rows": [
+    {
+      "period_label": "current",
+      "merchant_category": "electronics",
+      "gross_volume": "27512.33"
+    },
+    {
+      "period_label": "reference",
+      "merchant_category": "electronics",
+      "gross_volume": "27157.82"
+    },
+    {
+      "period_label": "current",
+      "merchant_category": "entertainment",
+      "gross_volume": "24533.22"
+    },
+    {
+      "period_label": "reference",
+      "merchant_category": "entertainment",
+      "gross_volume": "27930.67"
+    },
+    {
+      "period_label": "current",
+      "merchant_category": "healthcare",
+      "gross_volume": "25619.46"
+    },
+    {
+      "period_label": "reference",
+      "merchant_category": "healthcare",
+      "gross_volume": "26024.20"
+    },
+    {
+      "period_label": "current",
+      "merchant_category": "subscriptions",
+      "gross_volume": "24556.57"
+    },
+    {
+      "period_label": "current",
+      "merchant_category": "travel",
+      "gross_volume": "29841.61"
+    },
+    {
+      "period_label": "reference",
+      "merchant_category": "travel",
+      "gross_volume": "31415.16"
+    }
+  ],
+  "comparisons": []
+}

@@ -1,0 +1,21 @@
+{
+  "columns": [
+    "merchant_tier",
+    "unique_users"
+  ],
+  "rows": [
+    {
+      "merchant_tier": "enterprise",
+      "unique_users": 331
+    },
+    {
+      "merchant_tier": "mid_market",
+      "unique_users": 833
+    },
+    {
+      "merchant_tier": "smb",
+      "unique_users": 2234
+    }
+  ],
+  "comparisons": []
+}

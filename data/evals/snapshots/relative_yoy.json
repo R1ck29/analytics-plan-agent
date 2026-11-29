@@ -1,0 +1,26 @@
+{
+  "columns": [
+    "period_label",
+    "transactions"
+  ],
+  "rows": [
+    {
+      "period_label": "current",
+      "transactions": 1541
+    },
+    {
+      "period_label": "reference",
+      "transactions": 1520
+    }
+  ],
+  "comparisons": [
+    {
+      "dimension_values": {},
+      "metric": "transactions",
+      "current_value": 1541,
+      "reference_value": 1520,
+      "absolute_change": 21,
+      "growth_rate": "0.01381578947368421052631578947"
+    }
+  ]
+}
