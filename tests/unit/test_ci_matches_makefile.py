@@ -26,16 +26,19 @@ def makefile_commands() -> list[str]:
             recipes[target] = []
 
     ordered: list[str] = []
+    visited: set[str] = set()
 
     def visit(name: str) -> None:
+        if name in visited:
+            return
+        visited.add(name)
         for dependency in prerequisites[name]:
             visit(dependency)
         for recipe in recipes[name]:
             command = re.sub(r"\$\((\w+)\)", lambda m: variables[m[1]], recipe)
             if not command.startswith(PREFIX):
                 raise ValueError(f"{name}: {command!r} is not a '{PREFIX}' command")
-            if command not in ordered:
-                ordered.append(command)
+            ordered.append(command)
 
     visit("verify")
     return ordered
@@ -45,10 +48,12 @@ def workflow_commands() -> list[str]:
     workflow = yaml.safe_load(
         (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
     )
+    job = workflow["jobs"]["verify"]
+    # `if` or `continue-on-error` would let a job or step be skipped or ignored.
+    assert not {"if", "continue-on-error"} & set(job), job
     commands = []
-    for step in workflow["jobs"]["verify"]["steps"]:
+    for step in job["steps"]:
         if str(step.get("run", "")).startswith(PREFIX):
-            # `if` or `continue-on-error` would let a step be skipped or ignored.
             assert set(step) <= {"name", "run"}, step
             commands.append(step["run"])
     return commands

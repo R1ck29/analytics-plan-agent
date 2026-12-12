@@ -25,7 +25,7 @@ test: init-db
 	$(UV) pytest --cov=analytics_plan_agent --cov-report=term-missing --cov-fail-under=90
 	$(UV) python scripts/check_core_coverage.py
 
-test-safety:
+test-safety: init-db
 	$(UV) pytest tests/safety tests/unit
 
 eval: init-db
