@@ -1,4 +1,4 @@
-"""CI runs the same verification commands as `make verify`."""
+"""CI runs the same verification commands as `make verify`, in the same order."""
 
 import re
 from pathlib import Path
@@ -32,29 +32,27 @@ def makefile_commands() -> list[str]:
             visit(dependency)
         for recipe in recipes[name]:
             command = re.sub(r"\$\((\w+)\)", lambda m: variables[m[1]], recipe)
+            if not command.startswith(PREFIX):
+                raise ValueError(f"{name}: {command!r} is not a '{PREFIX}' command")
             if command not in ordered:
                 ordered.append(command)
 
     visit("verify")
-    return [command for command in ordered if command.startswith(PREFIX)]
+    return ordered
 
 
 def workflow_commands() -> list[str]:
     workflow = yaml.safe_load(
         (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
     )
-    steps = workflow["jobs"]["verify"]["steps"]
-    return [
-        step["run"] for step in steps if str(step.get("run", "")).startswith(PREFIX)
-    ]
+    commands = []
+    for step in workflow["jobs"]["verify"]["steps"]:
+        if str(step.get("run", "")).startswith(PREFIX):
+            # `if` or `continue-on-error` would let a step be skipped or ignored.
+            assert set(step) <= {"name", "run"}, step
+            commands.append(step["run"])
+    return commands
 
 
-def test_ci_runs_exactly_the_commands_make_verify_runs() -> None:
-    make, ci = set(makefile_commands()), set(workflow_commands())
-    assert (sorted(make - ci), sorted(ci - make)) == ([], [])
-
-
-def test_the_makefile_parser_found_the_verify_commands() -> None:
-    commands = makefile_commands()
-    assert len(commands) >= 10
-    assert all("$(" not in command for command in commands)
+def test_ci_runs_the_commands_make_verify_runs_in_order() -> None:
+    assert workflow_commands() == makefile_commands()
