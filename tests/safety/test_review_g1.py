@@ -5,13 +5,11 @@ repro binds the same literals as positional parameters.
 """
 
 import re
-from collections.abc import Callable, Iterator
+from collections.abc import Callable
 from dataclasses import replace
 from datetime import date
-from pathlib import Path
 from typing import Literal
 
-import duckdb
 import pytest
 import sqlglot
 from sqlglot import exp
@@ -24,17 +22,7 @@ from analytics_plan_agent.sql.gate_l2 import analyze_grains
 from analytics_plan_agent.sql.gate_models import RawSqlDraft
 from analytics_plan_agent.sql.safety import build_raw_query, check_query_static
 
-DB = Path("data/generated/ci_small.duckdb")
-
 type Build = Callable[[str], CompiledQuery]
-
-
-@pytest.fixture(scope="module")
-def db(request: pytest.FixtureRequest) -> Iterator[duckdb.DuckDBPyConnection]:
-    path = DB if DB.exists() else request.getfixturevalue("small_db")
-    con = duckdb.connect(str(path), read_only=True)
-    yield con
-    con.close()
 
 
 def _query(
@@ -107,7 +95,7 @@ MAJOR_1 = """WITH a AS (
 SELECT b.m, b.cnt, c.scnt FROM b INNER JOIN c ON b.m = c.m LIMIT 10"""
 
 # SQLGlot turns an unqualified identifier unit into the Var it builds for a
-# string, so only the token stream shows that DuckDB reads a column here.
+# string, so only the token stream shows that the unit is a column here.
 MAJOR_1_SIBLINGS = {
     "bare-identifier": MAJOR_1.replace("DATE_TRUNC(a.month,", "DATE_TRUNC(month,"),
     "quoted-identifier": MAJOR_1.replace("DATE_TRUNC(a.month,", 'DATE_TRUNC("month",'),
@@ -154,19 +142,6 @@ def test_major1_identifier_units_are_rejected(
     assert code in {"NON_SELECT_STATEMENT", "UNCLASSIFIABLE_GRAIN"}
 
 
-def test_major1_identifier_unit_is_a_column_in_duckdb() -> None:
-    # Why the token check exists: DuckDB truncates by the column's value.
-    row = (
-        duckdb.connect()
-        .execute(
-            "SELECT DATE_TRUNC(month, d) FROM "
-            "(SELECT 'week' AS month, DATE '2026-04-08' AS d)"
-        )
-        .fetchone()
-    )
-    assert row is not None and row[0].day == 6
-
-
 @BUILDS
 def test_major1_literal_units_still_join(
     catalog: SemanticCatalog, build: Build
@@ -185,7 +160,7 @@ def test_raw_draft_builder_rejects_major1(catalog: SemanticCatalog) -> None:
         build_raw_query(RawSqlDraft(sql=MAJOR_1), catalog)
 
 
-# MAJOR 2, verbatim: x and X are one alias to DuckDB but two to SQLGlot.
+# MAJOR 2, verbatim: x and X are one alias to a warehouse but two to SQLGlot.
 MAJOR_2 = """WITH a AS (
   SELECT f.channel AS ch, f.region AS rg, COUNT(1) AS n
   FROM fact_transactions AS f

@@ -13,6 +13,7 @@ from contextlib import contextmanager
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
+from threading import Lock
 from time import monotonic
 from typing import Any
 
@@ -49,7 +50,7 @@ from .boundary import (
     ExecutionLimits,
     ExecutionMode,
 )
-from .executor import PlanOnlyExecutor
+from .executor import PlanOnlyExecutor, bounded_catalog, unmet_boundary
 from .metadata import ColumnMetadata
 
 _FANOUT = {"DIM_KEY_NOT_UNIQUE", "CTE_GRAIN_NOT_UNIQUE", "JOIN_FANOUT_DETECTED"}
@@ -256,22 +257,25 @@ class FixtureWarehouseExecutor:
         )
         self.attestation_verifier = attestation_verifier
         self.db_calls = 0
+        self.execution_lock = Lock()
         self._recording: RecordedExecution | None = None
         self._approved_query: CompiledQuery | None = None
         self._executed = False
         self._guard_report: RuntimeGuardReport | None = None
 
-    def _require_boundary(self, query: CompiledQuery) -> None:
-        reasons = self.boundary.verify_or_reasons(
-            catalog_dialect=self.catalog.dialect,
-            executor_dialect=self.dialect,
-            current_policy_fingerprint=self.boundary.limits.policy_fingerprint(
-                self.boundary.dialect, self.catalog.fingerprint
-            ),
-            verifier=self.attestation_verifier,
-            query_dialect=query.dialect,
+    @classmethod
+    def load(cls, path: Path, catalog: SemanticCatalog) -> "FixtureWarehouseExecutor":
+        """Replay the recordings in ``path`` behind a boundary signed in memory."""
+        verifier = FixtureAttestationVerifier()
+        return cls(
+            catalog,
+            load_recordings(path),
+            boundary=verifier.attest(catalog),
+            attestation_verifier=verifier,
         )
-        if reasons:
+
+    def _require_boundary(self, query: CompiledQuery) -> None:
+        if reasons := unmet_boundary(self, self.catalog, query.dialect):
             raise AnalysisError("BOUNDARY_UNVERIFIED", ", ".join(reasons))
 
     def _fingerprint(self, sql: str, params: list[SqlParameter]) -> str:
@@ -293,7 +297,7 @@ class FixtureWarehouseExecutor:
     ) -> Iterator[None]:
         # Nothing that is bound to fail may spend the single-use approval.
         self._require_boundary(query)
-        check_query(query, self.catalog)
+        check_query(query, bounded_catalog(self.catalog, self.boundary.limits))
         recording = self._find(query)
         consume(directory, run_id, query)
         self._recording = recording

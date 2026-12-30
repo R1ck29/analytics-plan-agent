@@ -7,23 +7,25 @@ statically; every unsafe join that would fan out is also refused by L3 alone.
 """
 
 import random
-from collections.abc import Callable, Iterator
+import re
+from collections.abc import Callable
+from dataclasses import replace
 from datetime import date, timedelta
 from pathlib import Path
 
-import duckdb
 import pytest
+from recorded import NotBound, Session, warehouse
 from test_grain_fanout import fan_out
 
 from analytics_plan_agent.domain.errors import AnalysisError
 from analytics_plan_agent.domain.models import CompiledQuery
-from analytics_plan_agent.execution.duckdb_executor import DuckDBExecutor, connect
+from analytics_plan_agent.execution.approval import issue
 from analytics_plan_agent.semantic.catalog import SemanticCatalog
+from analytics_plan_agent.sql.dialects import SqlDialect
 from analytics_plan_agent.sql.gate_l3 import check_query_runtime
 from analytics_plan_agent.sql.gate_models import RawSqlDraft
 from analytics_plan_agent.sql.safety import build_raw_query, check_query_static
 
-DB = Path("data/generated/ci_small.duckdb")
 SEED = 20261128
 EARLIEST, LATEST = date(2024, 1, 1), date(2026, 6, 30)
 FACTS = {
@@ -36,29 +38,6 @@ UNITS = ["day", "week", "month", "quarter", "year"]
 
 type Rng = random.Random
 type Builder = Callable[[Rng], str]
-
-
-@pytest.fixture(scope="module")
-def db_path(request: pytest.FixtureRequest) -> Path:
-    return DB if DB.exists() else request.getfixturevalue("small_db")
-
-
-@pytest.fixture(scope="module")
-def db(db_path: Path, catalog: SemanticCatalog) -> Iterator[duckdb.DuckDBPyConnection]:
-    """The oracle's own connection, for queries the gate would refuse.
-
-    A failed query aborts the transaction of an executor's snapshot, so the
-    two never share a connection.
-    """
-    with connect(db_path, catalog) as connection:
-        yield connection
-
-
-@pytest.fixture
-def executor(db_path: Path, catalog: SemanticCatalog) -> Iterator[DuckDBExecutor]:
-    executor = DuckDBExecutor(db_path, catalog)
-    with executor.snapshot():
-        yield executor
 
 
 def _lit(day: date, rng: Rng) -> str:
@@ -557,21 +536,24 @@ def test_generator_is_large_distinct_and_deterministic() -> None:
 @pytest.mark.parametrize(("case", "sql"), SAFE_CASES, ids=[c for c, _ in SAFE_CASES])
 def test_safe_raw_sql_is_accepted_and_sound(
     catalog: SemanticCatalog,
-    executor: DuckDBExecutor,
-    db: duckdb.DuckDBPyConnection,
+    session: Session,
+    tmp_path: Path,
     case: str,
     sql: str,
 ) -> None:
     query = build_raw_query(RawSqlDraft(sql=sql), catalog)
-    report = check_query_runtime(query, catalog, executor)
+    report = check_query_runtime(query, catalog, session)
     assert report.passed, report.rejection
-    cursor = db.execute(sql)
-    columns = [c[0].casefold() for c in cursor.description]
-    rows = cursor.fetchall()
+    executor = warehouse(catalog)
+    issue(tmp_path, case, query)
+    with executor.approved(tmp_path, case, query):
+        result = executor.run(query)
+        assert executor.verify(None, query, result).passed
+    columns = [c.casefold() for c in result.columns]
     forbidden = {c.casefold() for c in catalog.raw["forbidden_output_columns"]}
-    assert len(rows) <= catalog.raw["policies"]["max_result_rows"]
+    assert len(result.rows) <= catalog.raw["policies"]["max_result_rows"]
     assert not forbidden.intersection(columns)
-    assert fan_out(db, query) == []
+    assert fan_out(query) == []
 
 
 @pytest.mark.parametrize(
@@ -586,22 +568,70 @@ def test_unsafe_raw_sql_is_rejected_statically(
     assert err.value.rejection is not None
 
 
+_HIVE_BUCKETS = {
+    "week": "DATE_SUB({0}, PMOD(DATEDIFF({0}, '1970-01-05'), 7))",
+    "month": "TRUNC({0}, 'MM')",
+    "year": "TRUNC({0}, 'YEAR')",
+}
+
+
+def _translated(case: str, sql: str, dialect: SqlDialect) -> str:
+    """Spell each date bucket in Hive; a day or quarter has no counterpart there."""
+    if dialect is not SqlDialect.HIVE:
+        return sql
+    if case.startswith("cast-join-timestamp-varchar"):
+        # TRUNC returns a STRING, so only a cast keeps the two key types apart.
+        key = "DATE_TRUNC('month', s.session_date)"
+        assert key in sql
+        sql = sql.replace(key, f"CAST({key} AS DATE)")
+
+    def bucket(match: re.Match[str]) -> str:
+        unit, column = match.groups()
+        return _HIVE_BUCKETS.get(unit, match[0]).format(column)
+
+    return re.sub(r"DATE_TRUNC\('(\w+)', ([\w.]+)\)", bucket, sql)
+
+
+@pytest.mark.parametrize("dialect", [SqlDialect.HIVE, SqlDialect.DATABRICKS])
+def test_the_static_verdicts_hold_in_every_dialect(
+    catalog: SemanticCatalog, dialect: SqlDialect
+) -> None:
+    target = replace(catalog, raw={**catalog.raw, "dialect": dialect.value})
+    accepted = 0
+    for case, sql in SAFE_CASES:
+        draft = RawSqlDraft(sql=_translated(case, sql, dialect))
+        if dialect is SqlDialect.HIVE and "DATE_TRUNC" in draft.sql:
+            with pytest.raises(AnalysisError) as err:
+                build_raw_query(draft, target)
+            assert err.value.details == "FORBIDDEN_FUNCTION", case
+        else:
+            assert build_raw_query(draft, target).dialect is dialect, case
+            accepted += 1
+    assert accepted >= 30
+    for case, sql in UNSAFE_CASES:
+        query = _query(_translated(case, sql, dialect)).model_copy(
+            update={"dialect": dialect}
+        )
+        with pytest.raises(AnalysisError) as err:
+            check_query_static(query, target)
+        assert err.value.code == "SQL_SAFETY_REJECTED", case
+        assert err.value.rejection is not None, case
+
+
 def test_fanning_unsafe_joins_are_rejected_by_l3_alone(
-    catalog: SemanticCatalog, db: duckdb.DuckDBPyConnection, db_path: Path
+    catalog: SemanticCatalog, session: Session
 ) -> None:
     fanning = []
     for case, sql in UNSAFE_CASES:
         if not case.startswith(tuple(UNSAFE_JOIN)):
             continue
         try:
-            found = fan_out(db, _query(sql))
-        except duckdb.Error:
+            found = fan_out(_query(sql))
+        except NotBound:
             continue
         if found:
             fanning.append(case)
-            executor = DuckDBExecutor(db_path, catalog)
-            with executor.snapshot():
-                report = check_query_runtime(_query(sql), catalog, executor)
+            report = check_query_runtime(_query(sql), catalog, session)
             assert not report.passed, case
             # Refused for what the guard found, not for a query it could not run.
             assert report.rejection is not None

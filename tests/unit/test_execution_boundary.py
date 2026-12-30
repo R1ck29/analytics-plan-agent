@@ -11,6 +11,7 @@ from pathlib import Path
 
 import pytest
 from pydantic import ValidationError
+from recorded import REMOVED_ENGINE
 
 from analytics_plan_agent.domain.errors import AnalysisError
 from analytics_plan_agent.domain.models import CompiledQuery, QueryResult
@@ -158,7 +159,7 @@ def test_boundary_opens_when_all_conditions_hold(
         ),
         # 3. all five dialects agree
         (boundary(), {"query_dialect": HIVE}, "DIALECT_MISMATCH"),
-        (boundary(), {"query_dialect": "duckdb"}, "DIALECT_MISMATCH"),
+        (boundary(), {"query_dialect": REMOVED_ENGINE}, "DIALECT_MISMATCH"),
         (boundary(), {"catalog_dialect": HIVE}, "DIALECT_MISMATCH"),
         (boundary(), {"executor_dialect": HIVE}, "DIALECT_MISMATCH"),
         (boundary(dialect=HIVE), {}, "DIALECT_MISMATCH"),
@@ -368,7 +369,7 @@ def test_limits_stay_within_their_ceilings(name: str, ceiling: int | None) -> No
         {"configured_cap_bytes": 0},
         {"overshoot_bound_bytes": -1},
         {"guaranteed_worst_case_bytes": 0},
-        {"dialect": "duckdb"},
+        {"dialect": REMOVED_ENGINE},
         {"unexpected": 1},
     ],
 )

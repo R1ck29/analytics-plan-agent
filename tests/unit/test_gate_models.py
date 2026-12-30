@@ -7,6 +7,7 @@ from typing import Any
 import pytest
 import yaml
 from pydantic import ValidationError
+from recorded import REMOVED_ENGINE
 
 from analytics_plan_agent.domain.errors import AnalysisError
 from analytics_plan_agent.domain.models import (
@@ -145,11 +146,11 @@ def test_aliases_are_normalized_without_a_dialect(name: str, raw: str) -> None:
     assert ColumnType.parse(name).raw == raw
 
 
-def test_duckdb_is_not_a_warehouse() -> None:
+def test_the_removed_engine_is_not_a_warehouse() -> None:
     with pytest.raises(ValueError):
         ColumnType.parse("HUGEINT")
     with pytest.raises(ValueError):
-        ColumnType.parse("INTEGER", dialect="duckdb")  # type: ignore[arg-type]
+        ColumnType.parse("INTEGER", dialect=REMOVED_ENGINE)  # type: ignore[arg-type]
 
 
 def test_explain_summary_requires_the_plan_flags() -> None:
@@ -200,7 +201,7 @@ def test_compiled_query_accepts_only_warehouse_dialects() -> None:
     assert CompiledQuery.model_validate(fields).dialect is SqlDialect.TRINO
     hive = CompiledQuery.model_validate(fields | {"dialect": "hive"})
     assert hive.dialect is SqlDialect.HIVE
-    for unsupported in ("duckdb", "postgres"):
+    for unsupported in (REMOVED_ENGINE, "postgres"):
         with pytest.raises(ValidationError):
             CompiledQuery.model_validate(fields | {"dialect": unsupported})
 
@@ -234,13 +235,13 @@ def _set_template(
 
 
 INVALID_CATALOGS: dict[str, Callable[[dict[str, Any]], object]] = {
-    "duckdb": lambda raw: raw.update(dialect="duckdb"),
+    "removed-engine": lambda raw: raw.update(dialect=REMOVED_ENGINE),
     "no-dialect": lambda raw: raw.pop("dialect"),
     "missing-template": lambda raw: raw["dimensions"]["month"][
         "expression_templates"
     ].pop("hive"),
     "extra-template": lambda raw: _set_template(
-        raw, "duckdb", "DATE_TRUNC('month', {date_col})"
+        raw, REMOVED_ENGINE, "DATE_TRUNC('month', {date_col})"
     ),
     # SQLGlot parses DATE_TRUNC in Hive, which has no such function.
     "hive-date-trunc": lambda raw: _set_template(

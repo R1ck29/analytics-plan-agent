@@ -1,9 +1,8 @@
 import json
-import shutil
 from pathlib import Path
 
-import duckdb
 import pytest
+from recorded import warehouse
 from typer.testing import CliRunner
 
 from analytics_plan_agent.config import resource
@@ -14,11 +13,17 @@ QUESTION = "Show gross volume, transactions and unique users for Q2 2026."
 
 
 @pytest.fixture(autouse=True)
-def local_paths(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, small_db: Path
-) -> None:
+def local_paths(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.setenv("ANALYTICS_ROOT", str(tmp_path / "artifacts"))
-    monkeypatch.setenv("ANALYTICS_DB", str(small_db))
+
+
+@pytest.fixture
+def proven(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Give every command an executor whose boundary holds; none ships with one."""
+    monkeypatch.setattr(
+        "analytics_plan_agent.orchestration.workflow.PlanOnlyExecutor",
+        lambda catalog, dialect: warehouse(catalog),
+    )
 
 
 def invoke(*args: str, stdin: str | None = None, code: int = 0) -> str:
@@ -28,6 +33,7 @@ def invoke(*args: str, stdin: str | None = None, code: int = 0) -> str:
     return result.output
 
 
+@pytest.mark.usefixtures("proven")
 def test_persist_preview_approve_execute_and_export(tmp_path: Path) -> None:
     a = json.loads(invoke("plan", "--question", QUESTION, "--json"))
     run = ("--run-id", a["run_id"])
@@ -54,6 +60,7 @@ def test_persist_preview_approve_execute_and_export(tmp_path: Path) -> None:
             assert json.loads(content)["result"] == result["result"]
 
 
+@pytest.mark.usefixtures("proven")
 def test_ask_defaults_and_approval(tmp_path: Path) -> None:
     declined = invoke("ask", "--question", QUESTION, stdin="\n")
     assert (
@@ -81,6 +88,7 @@ def test_ask_defaults_and_approval(tmp_path: Path) -> None:
     assert "Vega-Lite" in path.read_text(encoding="utf-8")
 
 
+@pytest.mark.usefixtures("proven")
 def test_clarify_interactive_and_separate_commands() -> None:
     a = json.loads(invoke("plan", "--question", "Show gross volume.", "--json"))
     assert a["status"] == "clarification" and a["query"] is None
@@ -103,19 +111,77 @@ def test_cli_errors_are_actionable() -> None:
     )
 
 
-def test_init_and_doctor(tmp_path: Path) -> None:
-    db = tmp_path / "demo.duckdb"
-    invoke("init-db", "--out", str(db))
-    assert "Validated 5 SQL exemplars" in invoke("doctor", "--db", str(db))
-    retyped = tmp_path / "retyped.duckdb"
-    shutil.copy(db, retyped)
-    with duckdb.connect(str(retyped)) as conn:
-        conn.execute("ALTER TABLE fact_sessions ALTER converted TYPE VARCHAR")
-    assert "SCHEMA_MISMATCH" in invoke("doctor", "--db", str(retyped), code=1)
-    assert invoke("doctor", "--db", str(tmp_path / "missing.duckdb"), code=1)
+def test_commands_only_plan_by_default(tmp_path: Path) -> None:
+    path = tmp_path / "plan.md"
+    output = invoke(
+        "ask", "--question", QUESTION, "--auto-approve", "--report", str(path)
+    )
+    for text in (output, path.read_text(encoding="utf-8")):
+        assert "plan_only" in text and "ATTESTATION_MISSING" in text
+        assert "SELECT" in text
+    a = json.loads(invoke("ask", "--question", QUESTION, "--auto-approve", "--json"))
+    assert (a["status"], a["db_calls"], a["result"]) == ("plan_only", 0, None)
+    for command in ("approve", "execute"):
+        assert "APPROVAL_REQUIRED" in invoke(command, "--run-id", a["run_id"], code=1)
+
+
+def test_an_approved_run_without_a_proven_boundary_fails(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    with monkeypatch.context() as patched:
+        patched.setattr(
+            "analytics_plan_agent.orchestration.workflow.PlanOnlyExecutor",
+            lambda catalog, dialect: warehouse(catalog),
+        )
+        a = json.loads(invoke("plan", "--question", QUESTION, "--json"))
+        invoke("approve", "--run-id", a["run_id"])
+    run = tmp_path / "artifacts" / "runs" / a["run_id"]
+    token = (run / "approval.json").read_bytes()
+    done = json.loads(invoke("execute", "--run-id", a["run_id"], "--json", code=1))
+    assert (done["status"], done["error_code"]) == ("plan_only", "BOUNDARY_UNVERIFIED")
+    assert done["db_calls"] == 0 and done["result"] is None
+    assert (run / "approval.json").read_bytes() == token
+
+
+def test_execution_cannot_be_enabled_by_configuration(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("ANALYTICS_EXECUTION_MODE", "plan_only")
+    assert "plan_only" in invoke("plan", "--question", QUESTION)
+    monkeypatch.setenv("ANALYTICS_EXECUTION_MODE", "auto_exec_enabled")
+    assert "Invalid arguments" in invoke("plan", "--question", QUESTION, code=1)
+
+
+def test_doctor(tmp_path: Path) -> None:
+    checked = invoke("doctor")
+    assert "Validated 5 SQL exemplars" in checked
+    assert "Boundary plan_only for trino" in checked
+    assert "ATTESTATION_MISSING" in checked
+    recorded = resource("data/evals/schema_snapshot.json")
+    schema = json.loads(recorded.read_text(encoding="utf-8"))
+    (column,) = [
+        c for c in schema["tables"]["fact_sessions"] if c["name"] == "converted"
+    ]
+    column["sql_type"] = "VARCHAR"
+    retyped = tmp_path / "retyped.json"
+    retyped.write_text(json.dumps(schema), encoding="utf-8")
+    assert "SCHEMA_MISMATCH" in invoke(
+        "doctor", "--schema-fixture", str(retyped), code=1
+    )
+    assert "FIXTURE_INVALID" in invoke(
+        "doctor", "--schema-fixture", str(tmp_path / "missing.json"), code=1
+    )
     assert "CATALOG_INVALID" in invoke(
         "doctor", "--config", str(tmp_path / "missing.yaml"), code=1
     )
+
+
+def test_evaluation_needs_the_recorded_executions(tmp_path: Path) -> None:
+    fixtures = tmp_path / "fixtures.json"
+    assert "FIXTURE_INVALID" in invoke("eval", "--fixtures", str(fixtures), code=1)
+    fixtures.write_text("{}", encoding="utf-8")
+    output = invoke("eval", "--fixtures", str(fixtures), code=1)
+    assert "Overall: 20/40" in output and "FIXTURE_NOT_RECORDED" in output
 
 
 def test_golden_scorecard_and_failed_gate(tmp_path: Path) -> None:
@@ -144,6 +210,7 @@ def test_golden_scorecard_and_failed_gate(tmp_path: Path) -> None:
     assert "snapshot" in invoke("eval", "--cases", str(cases), code=1)
 
 
+@pytest.mark.usefixtures("proven")
 @pytest.mark.parametrize("name", ["out.MD", "out.Html", "out.JSON"])
 def test_ask_report_extension_is_case_insensitive(tmp_path: Path, name: str) -> None:
     path = tmp_path / name
@@ -158,6 +225,7 @@ def test_ask_report_extension_is_case_insensitive(tmp_path: Path, name: str) -> 
     assert "gross_volume" in path.read_text(encoding="utf-8")
 
 
+@pytest.mark.usefixtures("proven")
 def test_ask_report_unknown_extension_is_rejected(tmp_path: Path) -> None:
     output = invoke(
         "ask",

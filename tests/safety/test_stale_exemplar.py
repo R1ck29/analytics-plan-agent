@@ -4,8 +4,10 @@ import json
 import shutil
 from pathlib import Path
 
+from recorded import Session, warehouse
+
 from analytics_plan_agent.config import resource
-from analytics_plan_agent.execution.duckdb_executor import DuckDBExecutor
+from analytics_plan_agent.execution.approval import issue
 from analytics_plan_agent.execution.inspector import DataInspectorProtocol
 from analytics_plan_agent.interfaces.evaluation import matches_snapshot
 from analytics_plan_agent.llm.base import RawSqlPlannerInput, RawSqlPlannerResult
@@ -14,6 +16,7 @@ from analytics_plan_agent.orchestration.workflow import Workflow
 from analytics_plan_agent.semantic.catalog import SemanticCatalog
 from analytics_plan_agent.sql.exemplars import ExemplarStore
 from analytics_plan_agent.sql.gate_models import RawSqlDraft
+from analytics_plan_agent.sql.safety import build_raw_query
 
 
 class _StaleCopyPlanner:
@@ -42,25 +45,27 @@ QUESTION = "What was the approval rate by region and payment method in November 
 
 
 def test_november_approval_rate_with_stale_october_exemplar(
-    small_db: Path, tmp_path: Path, catalog: SemanticCatalog
+    tmp_path: Path, catalog: SemanticCatalog
 ) -> None:
     directory = shutil.copytree(resource("configs/exemplars"), tmp_path / "exemplars")
     fixture = (
         Path(__file__).parents[1] / "fixtures/stale_exemplars/october_approval_rate.sql"
     )
     shutil.copy(fixture, directory)
-    executor = DuckDBExecutor(small_db, catalog)
-    with executor.snapshot():
-        store = ExemplarStore.load(directory, catalog, executor)
-        stale = store.select(QUESTION)[0]
-        assert stale.id == "october_approval_rate"
-        assert executor.connection is not None
-        cursor = executor.connection.execute(stale.sql)
+    # The runtime guard proves the stale exemplar as well; only its month is wrong.
+    store = ExemplarStore.load(directory, catalog, Session(catalog))
+    stale = store.select(QUESTION)[0]
+    assert stale.id == "october_approval_rate"
+    october = build_raw_query(RawSqlDraft(sql=stale.sql), catalog)
+    executor = warehouse(catalog)
+    issue(tmp_path, "october", october)
+    with executor.approved(tmp_path, "october", october):
         october_rates = {
-            (region, method): rate for region, method, _, _, rate in cursor.fetchall()
+            (row["region"], row["payment_method"]): row["approval_rate"]
+            for row in executor.run(october).rows
         }
 
-    flow = Workflow(small_db, root=tmp_path)
+    flow = Workflow(executor=executor, root=tmp_path)
     planner = RecordedRawSqlPlanner(resource("data/evals/recorded_raw_sql.jsonl"))
     artifact = flow.plan_raw_sql(QUESTION, planner, exemplars=store)
     flow.approve(artifact.run_id)

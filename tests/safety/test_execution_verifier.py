@@ -6,8 +6,8 @@ from decimal import Decimal
 from pathlib import Path
 from unittest.mock import Mock
 
-import duckdb
 import pytest
+from recorded import warehouse
 
 from analytics_plan_agent.analysis.verifier import verify
 from analytics_plan_agent.config import resource
@@ -18,7 +18,11 @@ from analytics_plan_agent.domain.models import (
     VerificationReport,
 )
 from analytics_plan_agent.execution.approval import consume, issue
-from analytics_plan_agent.execution.duckdb_executor import DuckDBExecutor
+from analytics_plan_agent.execution.fixtures import (
+    FixtureAttestationVerifier,
+    FixtureWarehouseExecutor,
+    RecordedResult,
+)
 from analytics_plan_agent.semantic.catalog import SemanticCatalog
 from analytics_plan_agent.sql.compiler import compile_query
 
@@ -56,9 +60,9 @@ def test_s21_expired_or_mismatched_permit(
 
 
 def test_s21_approval_is_single_use_and_read_only(
-    tmp_path: Path, small_db: Path, catalog: SemanticCatalog
+    tmp_path: Path, catalog: SemanticCatalog
 ) -> None:
-    executor = DuckDBExecutor(small_db, catalog)
+    executor = warehouse(catalog)
     query = compile_query(case_plan("en_summary"), catalog)
     other = compile_query(case_plan("en_trend"), catalog)
     with pytest.raises(AnalysisError, match="APPROVAL_REQUIRED"):
@@ -71,10 +75,9 @@ def test_s21_approval_is_single_use_and_read_only(
     assert executor.db_calls == 0
     issue(tmp_path, "demo", query)
     with executor.approved(tmp_path, "demo", query):
-        assert executor.connection is not None
-        assert executor.connection.execute(
-            "SELECT current_setting('access_mode')"
-        ).fetchall() == [("read_only",)]
+        attestation = executor.boundary.attestation
+        assert attestation is not None and attestation.read_only_enforced is True
+        assert executor.boundary.limits.read_only is True
         with pytest.raises(AnalysisError, match="APPROVAL_REQUIRED"):
             executor.run(other)
         raw = executor.run(query)
@@ -92,52 +95,46 @@ def test_s21_approval_is_single_use_and_read_only(
 
 @pytest.mark.parametrize("fault", ["rows", "bytes", "timeout"])
 def test_s21_runtime_resource_limits(
-    catalog: SemanticCatalog,
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    fault: str,
+    catalog: SemanticCatalog, tmp_path: Path, fault: str
 ) -> None:
-    # The DB-side LIMIT and the result transport cap are independent defenses.
+    # The warehouse-side LIMIT and the result transport cap are independent defenses.
     query = compile_query(case_plan("en_summary"), catalog)
-    connection = Mock()
-    cursor = connection.execute.return_value
-    cursor.description = [("value",)]
-    cursor.fetchmany.return_value = (
-        [(i,) for i in range(201)] if fault == "rows" else [("x" * 204801,)]
+    recorded = warehouse(catalog).recordings[query.query_fingerprint]
+    values = ["1"] * 201 if fault == "rows" else ["x" * 204801]
+    seconds = catalog.raw["policies"]["query_timeout_seconds"]
+    result = RecordedResult(
+        columns=["value"],
+        column_types=["VARCHAR"],
+        rows=[{"value": v} for v in (["1"] if fault == "timeout" else values)],
+        row_count=201 if fault == "rows" else 1,
+        elapsed_ms=seconds * 1000 + 1 if fault == "timeout" else 0,
     )
-    if fault == "timeout":
-        connection.execute.side_effect = duckdb.InterruptException("interrupted")
-    timer = Mock()
-    monkeypatch.setattr("analytics_plan_agent.execution.duckdb_executor.Timer", timer)
-    executor = DuckDBExecutor(tmp_path / "unused", catalog)
-    executor.connection = connection
-    executor._approved_query = query
-    with pytest.raises(
-        AnalysisError, match="DB_TIMEOUT" if fault == "timeout" else "RESULT_TOO_LARGE"
+    verifier = FixtureAttestationVerifier()
+    executor = FixtureWarehouseExecutor(
+        catalog,
+        {
+            query.query_fingerprint: recorded.model_copy(
+                update={"result": result, "probes": {}, "controls": {}}
+            )
+        },
+        boundary=verifier.attest(catalog),
+        attestation_verifier=verifier,
+    )
+    issue(tmp_path, "demo", query)
+    with (
+        executor.approved(tmp_path, "demo", query),
+        pytest.raises(AnalysisError) as error,
     ):
-        executor._read(query)
-    timer.assert_called_once_with(
-        catalog.raw["policies"]["query_timeout_seconds"], connection.interrupt
+        executor.run(query)
+    assert error.value.code == (
+        "DB_TIMEOUT" if fault == "timeout" else "RESULT_TOO_LARGE"
     )
-    timer.return_value.start.assert_called_once()
-    timer.return_value.cancel.assert_called_once()
-    timer.return_value.join.assert_called_once()
 
 
 def test_s22_duplicate_merchant_dimension_fails_closed(
     tmp_path: Path, catalog: SemanticCatalog
 ) -> None:
-    # Omit the PK deliberately to simulate a broken source dimension.
-    path = tmp_path / "duplicated.duckdb"
-    with duckdb.connect(str(path)) as conn:
-        conn.execute(
-            "CREATE TABLE dim_merchants AS SELECT 1 AS merchant_id, 'retail' AS merchant_category FROM range(2)"
-        )
-        conn.execute("""
-            CREATE TABLE fact_transactions AS SELECT i AS txn_id, DATE '2025-10-01' AS txn_date,
-            i AS user_id, 1 AS merchant_id, 9.00 AS amount_usd, 'approved' AS status
-            FROM range(40) r(i)
-        """)
+    # This dataset holds the only merchant twice, as a broken source would.
     plan = case_plan(
         "edge_small",
         dimensions=["merchant_category"],
@@ -146,7 +143,7 @@ def test_s22_duplicate_merchant_dimension_fails_closed(
         primary_period={"start": "2025-10-01", "end_exclusive": "2025-11-01"},
     )
     query = compile_query(plan, catalog)
-    executor = DuckDBExecutor(path, catalog)
+    executor = warehouse(catalog, "duplicated_dimension")
     issue(tmp_path, "demo", query)
     with executor.approved(tmp_path, "demo", query):
         with pytest.raises(AnalysisError, match="JOIN_FANOUT_DETECTED") as rejected:
@@ -166,11 +163,11 @@ def test_s22_duplicate_merchant_dimension_fails_closed(
 
 @pytest.mark.parametrize("top_n", [None, 1])
 def test_s23_control_total_catches_inflation(
-    tmp_path: Path, small_db: Path, catalog: SemanticCatalog, top_n: int | None
+    tmp_path: Path, catalog: SemanticCatalog, top_n: int | None
 ) -> None:
     plan = case_plan("en_methods", top_n=top_n, metrics=["transactions"], sort=None)
     query = compile_query(plan, catalog)
-    executor = DuckDBExecutor(small_db, catalog)
+    executor = warehouse(catalog)
     issue(tmp_path, "demo", query)
     with executor.approved(tmp_path, "demo", query):
         raw = executor.run(query)
@@ -260,14 +257,13 @@ def test_s24_undefined_metric_normalization(
 )
 def test_s25_unexpected_buckets_or_group_sizes(
     tmp_path: Path,
-    small_db: Path,
     catalog: SemanticCatalog,
     field: str,
     value: date | int,
 ) -> None:
     plan = case_plan("en_trend")
     query = compile_query(plan, catalog)
-    executor = DuckDBExecutor(small_db, catalog)
+    executor = warehouse(catalog)
     issue(tmp_path, "demo", query)
     with executor.approved(tmp_path, "demo", query):
         raw = executor.run(query)
@@ -278,11 +274,11 @@ def test_s25_unexpected_buckets_or_group_sizes(
 
 
 def test_s25_missing_fields_and_period_pair(
-    tmp_path: Path, small_db: Path, catalog: SemanticCatalog
+    tmp_path: Path, catalog: SemanticCatalog
 ) -> None:
     plan = case_plan("relative_yoy")
     query = compile_query(plan, catalog)
-    executor = DuckDBExecutor(small_db, catalog)
+    executor = warehouse(catalog)
     issue(tmp_path, "demo", query)
     with executor.approved(tmp_path, "demo", query):
         raw = executor.run(query)
@@ -296,11 +292,11 @@ def test_s25_missing_fields_and_period_pair(
 
 
 def test_s25_null_category_and_suppression(
-    tmp_path: Path, small_db: Path, catalog: SemanticCatalog
+    tmp_path: Path, catalog: SemanticCatalog
 ) -> None:
     plan = case_plan("edge_unknown", filters=[])
     query = compile_query(plan, catalog)
-    executor = DuckDBExecutor(small_db, catalog)
+    executor = warehouse(catalog)
     issue(tmp_path, "demo", query)
     with executor.approved(tmp_path, "demo", query):
         raw = executor.run(query)
@@ -314,10 +310,12 @@ def test_s25_null_category_and_suppression(
 
 
 def verified_run(
-    db: Path, tmp_path: Path, catalog: SemanticCatalog, plan: AnalysisPlan
+    executor: FixtureWarehouseExecutor,
+    tmp_path: Path,
+    catalog: SemanticCatalog,
+    plan: AnalysisPlan,
 ) -> tuple[QueryResult, VerificationReport]:
     query = compile_query(plan, catalog)
-    executor = DuckDBExecutor(db, catalog)
     issue(tmp_path, "demo", query)
     with executor.approved(tmp_path, "demo", query):
         raw = executor.run(query)
@@ -333,14 +331,14 @@ def verified_run(
     ],
 )
 def test_s25_multi_fact_suppression_never_fabricates_zero(
-    tmp_path: Path, small_db: Path, catalog: SemanticCatalog, metrics: list[str]
+    tmp_path: Path, catalog: SemanticCatalog, metrics: list[str]
 ) -> None:
     # Cross-border category slices have >= 20 session users but < 20 approved
     # transaction users; they must be omitted, not reported as 0 conversions.
     plan = case_plan(
         "en_mix", metrics=metrics, dimensions=["merchant_category", "region"]
     )
-    raw, report = verified_run(small_db, tmp_path, catalog, plan)
+    raw, report = verified_run(warehouse(catalog), tmp_path, catalog, plan)
     assert [c.details for c in report.checks if not c.passed] == []
     assert "SMALL_GROUP_SUPPRESSED" in {w.code for w in report.warnings}
     assert ("dining", "cross_border") not in {
@@ -354,15 +352,9 @@ def test_s25_multi_fact_suppression_never_fabricates_zero(
 
 
 def test_s25_key_absent_from_one_fact_is_reported_suppressed(
-    tmp_path: Path, small_db: Path, catalog: SemanticCatalog
+    tmp_path: Path, catalog: SemanticCatalog
 ) -> None:
-    path = tmp_path / "no_dining_txns.duckdb"
-    path.write_bytes(small_db.read_bytes())
-    with duckdb.connect(str(path)) as conn:
-        conn.execute(
-            "DELETE FROM fact_transactions WHERE merchant_id IN "
-            "(SELECT merchant_id FROM dim_merchants WHERE merchant_category = 'dining')"
-        )
+    # This dataset has dining sessions, but no dining transaction at all.
     # Neither fact CTE drops a group here; only the combining join omits dining.
     plan = case_plan(
         "en_mix",
@@ -375,7 +367,7 @@ def test_s25_key_absent_from_one_fact_is_reported_suppressed(
             }
         ],
     )
-    raw, report = verified_run(path, tmp_path, catalog, plan)
+    raw, report = verified_run(warehouse(catalog, "no_dining"), tmp_path, catalog, plan)
     assert [c.details for c in report.checks if not c.passed] == []
     assert "SMALL_GROUP_SUPPRESSED" in {w.code for w in report.warnings}
     assert "dining" not in {r["merchant_category"] for r in raw.rows}

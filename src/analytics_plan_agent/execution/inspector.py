@@ -4,24 +4,21 @@ Every data probe is an L1-checked aggregate with small-group suppression, so
 no user-level or merchant-level row can be returned.
 """
 
-from collections.abc import Callable
-from contextlib import AbstractContextManager
 from datetime import date, timedelta
 from decimal import Decimal
-from pathlib import Path
-from threading import Timer
 from typing import Literal, NoReturn, Protocol
 
-import duckdb
 from pydantic import Field
 
 from ..domain.errors import AnalysisError
 from ..domain.models import Cell, CompiledQuery, DateRange, SqlParameter, StrictModel
 from ..semantic.catalog import SemanticCatalog
+from ..sql.dialects import SqlDialect
 from ..sql.fingerprint import fingerprint
-from ..sql.gate_models import GateLayer, GateMode, reject
+from ..sql.gate_models import ColumnType, GateLayer, GateMode, reject
 from ..sql.safety import check_query_static
-from .duckdb_executor import connect
+from .executor import WarehouseExecutor, unmet_boundary
+from .metadata import SchemaMetadataProvider
 
 _ALIAS = {"fact_transactions": "f", "fact_sessions": "s", "dim_merchants": "d"}
 _BUCKETS = ("day", "week", "month", "quarter", "year")
@@ -33,7 +30,7 @@ _DEFAULT_DAYS = 90
 
 class ColumnSchema(StrictModel):
     name: str
-    duckdb_type: str
+    sql_type: str
     nullable: bool
     forbidden_in_output: bool
 
@@ -64,7 +61,7 @@ class ValueFrequency(StrictModel):
 class ColumnProfile(StrictModel):
     table: str
     column: str
-    duckdb_type: str
+    sql_type: str
     period: DateRange | None
     row_count: int
     non_null_count: int
@@ -104,19 +101,18 @@ def _deny(reason: str) -> NoReturn:
     reject(reason, layer=GateLayer.L1_SYNTAX)
 
 
-class DuckDBDataInspector:
-    """Budgeted inspector; each public call opens its own read-only snapshot."""
+class WarehouseDataInspector:
+    """Budgeted inspector; it probes only through a proven execution boundary."""
 
     def __init__(
         self,
-        db: Path,
+        executor: WarehouseExecutor,
+        metadata: SchemaMetadataProvider,
         catalog: SemanticCatalog,
-        *,
-        on_db_call: Callable[[], None] | None = None,
     ) -> None:
-        self.db = db
+        self.executor = executor
+        self.metadata = metadata
         self.catalog = catalog
-        self.on_db_call = on_db_call
         self.db_calls = 0
         self._calls = 0
         self._policy = catalog.raw["policies"]
@@ -130,30 +126,8 @@ class DuckDBDataInspector:
             raise AnalysisError("INSPECTION_BUDGET_EXCEEDED")
         self._calls += 1
 
-    def _connect(self) -> AbstractContextManager[duckdb.DuckDBPyConnection]:
-        return connect(self.db, self.catalog)
-
-    def _execute(
-        self, conn: duckdb.DuckDBPyConnection, sql: str, params: list[object]
-    ) -> list[tuple]:
-        timer = Timer(self._policy["probe_timeout_seconds"], conn.interrupt)
-        timer.start()
-        try:
-            self.db_calls += 1
-            if self.on_db_call:
-                self.on_db_call()
-            return conn.execute(sql, params).fetchall()
-        except duckdb.InterruptException:
-            raise AnalysisError("DB_TIMEOUT") from None
-        except duckdb.Error:
-            raise AnalysisError("DB_ERROR") from None
-        finally:
-            timer.cancel()
-            timer.join()
-
     def _query(
         self,
-        conn: duckdb.DuckDBPyConnection,
         sql: str,
         params: list[SqlParameter],
         columns: list[str],
@@ -172,8 +146,36 @@ class DuckDBDataInspector:
         )
         # RAW_SQL vocabulary for MIN/MAX; all values are still bound parameters.
         check_query_static(query, self.catalog, mode=GateMode.RAW_SQL)
-        rows = self._execute(conn, sql, [p.value for p in params])
+        reasons = unmet_boundary(self.executor, self.catalog, query.dialect)
+        if reasons:
+            raise AnalysisError("BOUNDARY_UNVERIFIED", ", ".join(reasons))
+        self.db_calls += 1
+        rows = self.executor.execute_probe(sql, params)
+        if any(len(row) != len(columns) for row in rows):
+            raise AnalysisError("DB_ERROR")
         return [dict(zip(columns, row, strict=True)) for row in rows]
+
+    def _scalar(
+        self, sql: str, params: list[SqlParameter], columns: list[str]
+    ) -> dict[str, Cell]:
+        rows = self._query(sql, params, columns)
+        if len(rows) != 1:
+            raise AnalysisError("DB_ERROR")
+        return rows[0]
+
+    def _bucket(self, unit: str, column: str) -> str:
+        """Round a DATE column down with functions that the dialect really has."""
+        rule = self.catalog.raw["dimensions"].get(unit)
+        if rule:
+            template = rule["expression_templates"][self.catalog.dialect.value]
+            return template.format(date_col=column)
+        if self.catalog.dialect is not SqlDialect.HIVE:
+            return f"DATE_TRUNC('{unit}', {column})"
+        if unit == "day":
+            return column
+        if unit == "year":
+            return f"CAST(TRUNC({column}, 'YEAR') AS DATE)"
+        _deny("FORBIDDEN_FUNCTION")
 
     def _column(self, table: str, column: str) -> str:
         tables = self.catalog.raw["tables"]
@@ -223,39 +225,45 @@ class DuckDBDataInspector:
     def _limit(self, value: int) -> SqlParameter:
         return SqlParameter(kind="integer", source="limit", value=value)
 
+    def _type(self, sql_type: str) -> ColumnType | None:
+        try:
+            return ColumnType.parse(sql_type, self.catalog.dialect)
+        except ValueError:  # A type outside the warehouse contract.
+            return None
+
     def describe_schema(self) -> SchemaSnapshot:
         self._spend()
         forbidden = set(self.catalog.raw["forbidden_output_columns"])
         tables = []
-        with self._connect() as conn:
-            for table, rule in self.catalog.raw["tables"].items():
-                # Metadata only: DESCRIBE of an allowlisted table scans no rows.
-                described = {
-                    row[0]: row
-                    for row in self._execute(conn, f'DESCRIBE "{table}"', [])
-                }
-                columns = []
-                for name in rule["allowed_columns"]:
-                    row = described.get(name)
-                    expected = self.catalog.column_type(table, name).raw
-                    if row is None or row[1] != expected:
-                        raise AnalysisError("SCHEMA_MISMATCH")
-                    columns.append(
-                        ColumnSchema(
-                            name=name,
-                            duckdb_type=expected,
-                            nullable=row[2] == "YES",
-                            forbidden_in_output=name in forbidden,
-                        )
-                    )
-                tables.append(
-                    TableSchema(
-                        table=table,
-                        role=rule["role"],
-                        date_column=rule.get("date_column"),
-                        columns=columns,
+        # Metadata only: no probe runs, so this needs no execution boundary.
+        if self.metadata.dialect != self.catalog.dialect:
+            raise AnalysisError("SCHEMA_MISMATCH", "dialect")
+        rules = self.catalog.raw["tables"]
+        described = self.metadata.list_table_columns(list(rules))
+        for table, rule in rules.items():
+            actual = {column.name: column for column in described.get(table, [])}
+            columns = []
+            for name in rule["allowed_columns"]:
+                expected = self.catalog.column_type(table, name)
+                column = actual.get(name)
+                if column is None or self._type(column.sql_type) != expected:
+                    raise AnalysisError("SCHEMA_MISMATCH", f"{table}.{name}")
+                columns.append(
+                    ColumnSchema(
+                        name=name,
+                        sql_type=expected.raw,
+                        nullable=column.nullable,
+                        forbidden_in_output=name in forbidden,
                     )
                 )
+            tables.append(
+                TableSchema(
+                    table=table,
+                    role=rule["role"],
+                    date_column=rule.get("date_column"),
+                    columns=columns,
+                )
+            )
         return SchemaSnapshot(
             semantic_version=self.catalog.version,
             earliest_date=date.fromisoformat(self._policy["earliest_date"]),
@@ -279,40 +287,31 @@ class DuckDBDataInspector:
             f"SELECT COUNT(1) AS row_count, COUNT({ref}) AS non_null_count, "
             f"COUNT(DISTINCT {ref}) AS distinct_count"
         )
-        with self._connect() as conn:
-            if window is None:
-                # Merchant attributes: counts only, no single-merchant value.
-                (scalar,) = self._query(
-                    conn,
-                    f"{select} FROM dim_merchants AS d LIMIT ?",
-                    [self._limit(1)],
-                    counts,
-                )
-                visible = False
-            else:
-                source, params = self._scan(table, window)
-                users = f"COUNT(DISTINCT {_ALIAS[table]}.user_id) AS unique_users"
-                (scalar,) = self._query(
-                    conn,
-                    f"{select}, MIN({ref}) AS min_value, MAX({ref}) AS max_value, "
-                    f"{users} {source} LIMIT ?",
-                    [*params, self._limit(1)],
-                    [*counts, "min_value", "max_value", "unique_users"],
-                )
-                visible = (
-                    _count(scalar["unique_users"]) >= self._policy["min_group_users"]
-                )
-            top: list[ValueFrequency] = []
-            if typ in _CATEGORICAL:
-                top = self._top_values(
-                    conn, table, column, window or self._period(None)
-                )
+        if window is None:
+            # Merchant attributes: counts only, no single-merchant value.
+            scalar = self._scalar(
+                f"{select} FROM dim_merchants AS d LIMIT ?", [self._limit(1)], counts
+            )
+            visible = False
+        else:
+            source, params = self._scan(table, window)
+            users = f"COUNT(DISTINCT {_ALIAS[table]}.user_id) AS unique_users"
+            scalar = self._scalar(
+                f"{select}, MIN({ref}) AS min_value, MAX({ref}) AS max_value, "
+                f"{users} {source} LIMIT ?",
+                [*params, self._limit(1)],
+                [*counts, "min_value", "max_value", "unique_users"],
+            )
+            visible = _count(scalar["unique_users"]) >= self._policy["min_group_users"]
+        top: list[ValueFrequency] = []
+        if typ in _CATEGORICAL:
+            top = self._top_values(table, column, window or self._period(None))
         rows = _count(scalar["row_count"])
         non_null = _count(scalar["non_null_count"])
         return ColumnProfile(
             table=table,
             column=column,
-            duckdb_type=typ,
+            sql_type=typ,
             period=window,
             row_count=rows,
             non_null_count=non_null,
@@ -329,7 +328,6 @@ class DuckDBDataInspector:
 
     def _top_values(
         self,
-        conn: duckdb.DuckDBPyConnection,
         table: str,
         column: str,
         period: DateRange,
@@ -340,7 +338,6 @@ class DuckDBDataInspector:
             value = f"COALESCE({value}, 'UNKNOWN')"
         users = "f" if table == "dim_merchants" else _ALIAS[table]
         rows = self._query(
-            conn,
             f"SELECT {value} AS value, COUNT(1) AS row_count, "
             f"COUNT(DISTINCT {users}.user_id) AS unique_users {source} GROUP BY 1 "
             f"HAVING COUNT(DISTINCT {users}.user_id) >= ? "
@@ -379,7 +376,7 @@ class DuckDBDataInspector:
         for name in dimensions:
             if name in _BUCKETS:
                 projections.append(
-                    f"DATE_TRUNC('{name}', {alias}.{date_column}) AS {name}"
+                    f"{self._bucket(name, f'{alias}.{date_column}')} AS {name}"
                 )
                 continue
             if self._column(table, name) not in _CATEGORICAL:
@@ -399,14 +396,12 @@ class DuckDBDataInspector:
         source, params = self._scan(table, window)
         keys = ", ".join(str(i + 1) for i in range(len(dimensions)))
         columns = [*dimensions, *metrics]
-        with self._connect() as conn:
-            rows = self._query(
-                conn,
-                f"SELECT {', '.join(projections)} {source} GROUP BY {keys} "
-                f"HAVING COUNT(DISTINCT {alias}.user_id) >= ? ORDER BY {keys} LIMIT ?",
-                [*params, self._threshold(), self._limit(limit)],
-                columns,
-            )
+        rows = self._query(
+            f"SELECT {', '.join(projections)} {source} GROUP BY {keys} "
+            f"HAVING COUNT(DISTINCT {alias}.user_id) >= ? ORDER BY {keys} LIMIT ?",
+            [*params, self._threshold(), self._limit(limit)],
+            columns,
+        )
         return AggregateSample(
             table=table,
             dimensions=dimensions,

@@ -8,7 +8,6 @@ __pycache__/
 htmlcov/
 .env*
 !.env.example
-*.duckdb*
 *.parquet
 artifacts/
 *.log

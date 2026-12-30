@@ -1,20 +1,26 @@
 """Exemplars are gate-validated at load; inspection returns only k-anonymous aggregates."""
 
 import shutil
-from collections.abc import Iterator
 from dataclasses import replace
 from datetime import date
 from pathlib import Path
 
-import duckdb
 import pytest
+from recorded import Session, warehouse
 
 from analytics_plan_agent.config import resource
 from analytics_plan_agent.domain.errors import AnalysisError
 from analytics_plan_agent.domain.models import DateRange
-from analytics_plan_agent.execution.duckdb_executor import DuckDBExecutor
+from analytics_plan_agent.execution.approval import issue
+from analytics_plan_agent.execution.boundary import ExecutionMode
 from analytics_plan_agent.execution.executor import PlanOnlyExecutor
-from analytics_plan_agent.execution.inspector import DuckDBDataInspector
+from analytics_plan_agent.execution.fixtures import (
+    FixtureAttestationVerifier,
+    FixtureMetadataProvider,
+    RecordedSchema,
+)
+from analytics_plan_agent.execution.inspector import WarehouseDataInspector
+from analytics_plan_agent.execution.metadata import ColumnMetadata
 from analytics_plan_agent.semantic.catalog import SemanticCatalog
 from analytics_plan_agent.sql.dialects import SqlDialect
 from analytics_plan_agent.sql.exemplars import ExemplarStore
@@ -22,36 +28,24 @@ from analytics_plan_agent.sql.gate_models import RawSqlDraft
 from analytics_plan_agent.sql.safety import build_raw_query
 
 EXEMPLARS = resource("configs/exemplars")
-DB = Path("data/generated/ci_small.duckdb")
 FORBIDDEN = ["user_id", "txn_id", "session_id", "merchant_id", "merchant_code"]
 GOOD = "quarterly_volume_summary"
 
 
-@pytest.fixture(scope="module")
-def db_path(request: pytest.FixtureRequest) -> Path:
-    return DB if DB.exists() else request.getfixturevalue("small_db")
-
-
-@pytest.fixture
-def db(db_path: Path, catalog: SemanticCatalog) -> Iterator[DuckDBExecutor]:
-    executor = DuckDBExecutor(db_path, catalog)
-    with executor.snapshot():
-        yield executor
-
-
 def test_checked_in_exemplars_pass_every_layer_and_execute(
-    catalog: SemanticCatalog, db: DuckDBExecutor
+    tmp_path: Path, catalog: SemanticCatalog, session: Session
 ) -> None:
-    before = db.db_calls
-    store = ExemplarStore.load(EXEMPLARS, catalog, db)
+    store = ExemplarStore.load(EXEMPLARS, catalog, session)
     assert len(store.exemplars) == 5
     # The runtime guard describes and explains each one at least.
-    assert db.db_calls - before >= 2 * len(store.exemplars)
-    assert db.connection is not None
+    assert session.db_calls >= 2 * len(store.exemplars)
+    executor = warehouse(catalog)
     for exemplar in store.exemplars:
         query = build_raw_query(RawSqlDraft(sql=exemplar.sql), catalog)
         assert exemplar.query_fingerprint == query.query_fingerprint
-        rows = db.connection.execute(exemplar.sql).fetchall()
+        issue(tmp_path, "run", query)
+        with executor.approved(tmp_path, "run", query):
+            rows = executor.run(query).rows
         assert 0 < len(rows) <= catalog.raw["policies"]["max_result_rows"]
 
 
@@ -94,6 +88,20 @@ def test_a_plan_only_executor_never_probes(catalog: SemanticCatalog) -> None:
     """Without a proven boundary the static gate alone validates exemplars."""
     executor = PlanOnlyExecutor(catalog)
     assert len(ExemplarStore.load(EXEMPLARS, catalog, executor).exemplars) == 5
+
+
+def test_a_boundary_looser_than_the_catalog_never_probes(
+    catalog: SemanticCatalog,
+) -> None:
+    executor = Session(catalog)
+    verifier = FixtureAttestationVerifier()
+    loose = executor.boundary.limits.model_copy(
+        update={"max_scan_bytes": 100 * 1024**3}
+    )
+    executor.boundary = verifier.attest(catalog, limits=loose)
+    executor.attestation_verifier = verifier
+    assert len(ExemplarStore.load(EXEMPLARS, catalog, executor).exemplars) == 5
+    assert executor.db_calls == 0
 
 
 def test_select_is_deterministic_lexical_ranking(catalog: SemanticCatalog) -> None:
@@ -194,47 +202,41 @@ def test_duplicate_ids_and_empty_directory_fail_closed(
 
 
 def test_runtime_rejected_exemplar_fails_closed(
-    tmp_path: Path, catalog: SemanticCatalog, db_path: Path
+    tmp_path: Path, catalog: SemanticCatalog
 ) -> None:
     raw = {**catalog.raw, "policies": {**catalog.raw["policies"]}}
     raw["policies"]["max_estimated_scan_rows"] = 1
     shutil.copy(EXEMPLARS / f"{GOOD}.sql", tmp_path)
     strict = SemanticCatalog(raw)
-    executor = DuckDBExecutor(db_path, strict)
     assert len(ExemplarStore.load(tmp_path, strict).exemplars) == 1
-    with (
-        executor.snapshot(),
-        pytest.raises(AnalysisError, match="EXEMPLAR_INVALID"),
-    ):
-        ExemplarStore.load(tmp_path, strict, executor)
-
-
-@pytest.fixture(scope="module")
-def inspector_db(db_path: Path, tmp_path_factory: pytest.TempPathFactory) -> Path:
-    # DuckDB refuses a second in-process connection with a different config.
-    copy = tmp_path_factory.mktemp("inspector") / "snapshot.duckdb"
-    shutil.copy(db_path, copy)
-    return copy
+    with pytest.raises(AnalysisError, match="EXEMPLAR_INVALID") as err:
+        ExemplarStore.load(tmp_path, strict, Session(strict))
+    assert "Runtime guard rejected query" in err.value.details
 
 
 @pytest.fixture
-def inspector(inspector_db: Path, catalog: SemanticCatalog) -> DuckDBDataInspector:
-    return DuckDBDataInspector(inspector_db, catalog)
+def inspector(
+    session: Session,
+    fixture_metadata: FixtureMetadataProvider,
+    catalog: SemanticCatalog,
+) -> WarehouseDataInspector:
+    return WarehouseDataInspector(session, fixture_metadata, catalog)
 
 
 def test_describe_schema_lists_allowlist_with_exact_types(
-    inspector: DuckDBDataInspector, catalog: SemanticCatalog
+    inspector: WarehouseDataInspector, catalog: SemanticCatalog
 ) -> None:
     snapshot = inspector.describe_schema()
     assert {t.table for t in snapshot.tables} == set(catalog.raw["tables"])
     for table in snapshot.tables:
-        assert {c.name: c.duckdb_type for c in table.columns} == {
+        assert {c.name: c.sql_type for c in table.columns} == {
             c: catalog.column_type(table.table, c).raw
             for c in catalog.raw["tables"][table.table]["allowed_columns"]
         }
         for column in table.columns:
             assert column.forbidden_in_output is (column.name in FORBIDDEN)
     assert snapshot.min_group_users == 20 and inspector.calls_used == 1
+    assert inspector.db_calls == 0
 
 
 @pytest.mark.parametrize(
@@ -248,7 +250,7 @@ def test_describe_schema_lists_allowlist_with_exact_types(
     ],
 )
 def test_profile_rejects_forbidden_columns(
-    inspector: DuckDBDataInspector, table: str, column: str
+    inspector: WarehouseDataInspector, table: str, column: str
 ) -> None:
     with pytest.raises(AnalysisError) as err:
         inspector.profile_column(table, column)
@@ -267,7 +269,7 @@ def test_profile_rejects_forbidden_columns(
     ],
 )
 def test_profile_rejects_unlisted_relations(
-    inspector: DuckDBDataInspector, table: str, column: str, detail: str
+    inspector: WarehouseDataInspector, table: str, column: str, detail: str
 ) -> None:
     with pytest.raises(AnalysisError) as err:
         inspector.profile_column(table, column)
@@ -275,7 +277,7 @@ def test_profile_rejects_unlisted_relations(
 
 
 def test_dimension_profile_suppresses_small_categories(
-    inspector: DuckDBDataInspector,
+    inspector: WarehouseDataInspector,
 ) -> None:
     profile = inspector.profile_column("dim_merchants", "merchant_category")
     values = {v.value: v for v in profile.top_values}
@@ -289,7 +291,7 @@ def test_dimension_profile_suppresses_small_categories(
 
 
 def test_fact_profile_defaults_to_recent_bounded_period(
-    inspector: DuckDBDataInspector,
+    inspector: WarehouseDataInspector,
 ) -> None:
     profile = inspector.profile_column("fact_transactions", "channel")
     assert profile.period == DateRange(
@@ -313,14 +315,14 @@ def test_fact_profile_defaults_to_recent_bounded_period(
     ],
 )
 def test_profile_period_is_bounded(
-    inspector: DuckDBDataInspector, period: DateRange
+    inspector: WarehouseDataInspector, period: DateRange
 ) -> None:
     with pytest.raises(AnalysisError, match="MISSING_DATE_BOUND"):
         inspector.profile_column("fact_sessions", "channel", period)
 
 
 def test_sample_aggregates_never_returns_small_groups(
-    inspector: DuckDBDataInspector,
+    inspector: WarehouseDataInspector,
 ) -> None:
     sample = inspector.sample_aggregates(
         "dim_merchants", ["merchant_category", "merchant_tier"], limit=20
@@ -346,7 +348,7 @@ def test_sample_aggregates_never_returns_small_groups(
     ],
 )
 def test_sample_aggregates_rejects_unsafe_requests(
-    inspector: DuckDBDataInspector,
+    inspector: WarehouseDataInspector,
     table: str,
     dimensions: list[str],
     limit: int,
@@ -358,7 +360,7 @@ def test_sample_aggregates_rejects_unsafe_requests(
 
 
 def test_every_inspection_query_passes_l1(
-    inspector: DuckDBDataInspector, monkeypatch: pytest.MonkeyPatch
+    inspector: WarehouseDataInspector, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from analytics_plan_agent.execution import inspector as module
 
@@ -376,7 +378,7 @@ def test_every_inspection_query_passes_l1(
     assert len(checked) == inspector.db_calls == 3
 
 
-def test_inspection_budget_is_enforced(inspector: DuckDBDataInspector) -> None:
+def test_inspection_budget_is_enforced(inspector: WarehouseDataInspector) -> None:
     for _ in range(10):
         inspector.sample_aggregates("fact_sessions", ["channel"], limit=1)
     with pytest.raises(AnalysisError, match="INSPECTION_BUDGET_EXCEEDED"):
@@ -384,20 +386,138 @@ def test_inspection_budget_is_enforced(inspector: DuckDBDataInspector) -> None:
     assert inspector.calls_used == 10
 
 
-def test_database_errors_fail_closed(tmp_path: Path, catalog: SemanticCatalog) -> None:
-    empty = tmp_path / "empty.duckdb"
-    duckdb.connect(str(empty)).close()
-    with pytest.raises(AnalysisError, match="DB_ERROR"):
-        DuckDBDataInspector(empty, catalog).sample_aggregates(
-            "fact_sessions", ["channel"]
-        )
-    with pytest.raises(AnalysisError, match="DB_ERROR"):
-        DuckDBDataInspector(empty, catalog).describe_schema()
-
-
-def test_inspector_refuses_a_warehouse_it_cannot_open(
-    inspector_db: Path, catalog: SemanticCatalog
+def test_probe_errors_fail_closed(
+    inspector: WarehouseDataInspector, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    hive = DuckDBDataInspector(inspector_db, _in_dialect(catalog, SqlDialect.HIVE))
-    with pytest.raises(AnalysisError, match="BOUNDARY_UNVERIFIED"):
+    def broken(*_: object) -> None:
+        raise AnalysisError("DB_ERROR")
+
+    monkeypatch.setattr(inspector.executor, "execute_probe", broken)
+    with pytest.raises(AnalysisError, match="DB_ERROR"):
+        inspector.sample_aggregates("fact_sessions", ["channel"])
+
+
+@pytest.mark.parametrize("rows", [[], [(1, 1, 1)], [(None,) * 6], [(1,) * 6] * 2])
+def test_malformed_probe_results_fail_closed(
+    inspector: WarehouseDataInspector,
+    monkeypatch: pytest.MonkeyPatch,
+    rows: list[tuple],
+) -> None:
+    monkeypatch.setattr(inspector.executor, "execute_probe", lambda *_: rows)
+    with pytest.raises(AnalysisError, match="DB_ERROR"):
+        inspector.profile_column("fact_transactions", "amount_usd")
+
+
+def _probe(inspector: WarehouseDataInspector) -> None:
+    inspector.sample_aggregates("fact_sessions", ["channel"], limit=1)
+
+
+def test_an_unproven_boundary_allows_metadata_but_no_probe(
+    session: Session,
+    fixture_metadata: FixtureMetadataProvider,
+    catalog: SemanticCatalog,
+) -> None:
+    plan_only = WarehouseDataInspector(
+        PlanOnlyExecutor(catalog), fixture_metadata, catalog
+    )
+    assert plan_only.describe_schema().tables
+    for call in (
+        lambda: _probe(plan_only),
+        lambda: plan_only.profile_column("fact_transactions", "channel"),
+        lambda: plan_only.profile_column("dim_merchants", "merchant_tier"),
+    ):
+        with pytest.raises(AnalysisError) as err:
+            call()
+        assert err.value.code == "BOUNDARY_UNVERIFIED"
+        assert "ATTESTATION_MISSING" in err.value.details
+
+    proven = session.boundary
+    assert proven.attestation is not None
+    forged = proven.attestation.model_copy(update={"signature": "0" * 64})
+    inspector = WarehouseDataInspector(session, fixture_metadata, catalog)
+    for change, unmet in (
+        ({"attestation": forged}, "ATTESTATION_UNVERIFIED"),
+        ({"mode": ExecutionMode.PLAN_ONLY}, "MODE_NOT_AUTO_EXEC"),
+        ({"dialect": SqlDialect.HIVE}, "DIALECT_MISMATCH"),
+    ):
+        session.boundary = proven.model_copy(update=change)
+        with pytest.raises(AnalysisError, match="BOUNDARY_UNVERIFIED") as err:
+            _probe(inspector)
+        assert unmet in err.value.details
+    assert plan_only.db_calls == inspector.db_calls == session.db_calls == 0
+    session.boundary = proven
+    _probe(inspector)
+    assert inspector.db_calls == session.db_calls == 1
+
+
+def test_inspector_refuses_a_warehouse_of_another_dialect(
+    session: Session,
+    fixture_metadata: FixtureMetadataProvider,
+    catalog: SemanticCatalog,
+) -> None:
+    hive = WarehouseDataInspector(
+        session, fixture_metadata, _in_dialect(catalog, SqlDialect.HIVE)
+    )
+    with pytest.raises(AnalysisError, match="SCHEMA_MISMATCH"):
         hive.describe_schema()
+    with pytest.raises(AnalysisError, match="BOUNDARY_UNVERIFIED"):
+        _probe(hive)
+    assert session.db_calls == 0
+
+
+@pytest.mark.parametrize("sql_type", [None, "DOUBLE", "GEOGRAPHY"])
+def test_describe_schema_detects_drift(
+    session: Session, catalog: SemanticCatalog, sql_type: str | None
+) -> None:
+    """A lost, retyped or unreadable column never reaches a planner."""
+    text = resource("data/evals/schema_snapshot.json").read_text(encoding="utf-8")
+    schema = RecordedSchema.model_validate_json(text)
+    first, *others = schema.tables["fact_sessions"]
+    changed: list[ColumnMetadata] = (
+        [first.model_copy(update={"sql_type": sql_type})] if sql_type else []
+    )
+    tables = {**schema.tables, "fact_sessions": [*changed, *others]}
+    metadata = FixtureMetadataProvider(schema.model_copy(update={"tables": tables}))
+    with pytest.raises(AnalysisError, match="SCHEMA_MISMATCH"):
+        WarehouseDataInspector(session, metadata, catalog).describe_schema()
+
+
+HIVE_BUCKETS = {
+    "day": "f.txn_date AS day",
+    "week": "PMOD(DATEDIFF(f.txn_date, '1970-01-05'), 7)",
+    "month": "TRUNC(f.txn_date, 'MM')",
+    "year": "TRUNC(f.txn_date, 'YEAR')",
+}
+
+
+@pytest.mark.parametrize("dialect", list(SqlDialect))
+@pytest.mark.parametrize("unit", ["day", "week", "month", "quarter", "year"])
+def test_date_buckets_use_functions_of_the_dialect(
+    fixture_metadata: FixtureMetadataProvider,
+    catalog: SemanticCatalog,
+    monkeypatch: pytest.MonkeyPatch,
+    dialect: SqlDialect,
+    unit: str,
+) -> None:
+    target = _in_dialect(catalog, dialect)
+    executor = Session(target)
+    probed: list[str] = []
+
+    def answer(sql: str, params: list[object]) -> list[tuple]:
+        probed.append(sql)
+        return []
+
+    monkeypatch.setattr(executor, "execute_probe", answer)
+    inspector = WarehouseDataInspector(executor, fixture_metadata, target)
+    if dialect is SqlDialect.HIVE and unit == "quarter":
+        with pytest.raises(AnalysisError) as err:
+            inspector.sample_aggregates("fact_transactions", [unit])
+        assert err.value.details == "FORBIDDEN_FUNCTION"
+        return
+    # Every probe passed the static gate of its dialect before it got here.
+    inspector.sample_aggregates("fact_transactions", [unit])
+    (sql,) = probed
+    if dialect is SqlDialect.HIVE:
+        assert HIVE_BUCKETS[unit] in sql and "DATE_TRUNC" not in sql
+    else:
+        assert f"DATE_TRUNC('{unit}', f.txn_date) AS {unit}" in sql

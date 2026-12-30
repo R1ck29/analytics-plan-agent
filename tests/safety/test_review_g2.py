@@ -1,27 +1,26 @@
 """Gate v2 G2 cross-family review repros, pinned verbatim, plus their siblings.
 
 The G2 class: SQLGlot silently drops or rewrites source tokens, so the AST the
-gate analyzes is not the statement DuckDB executes. Each repro passed the
+gate analyzes is not the statement a warehouse executes. Each repro passed the
 static gate before its fix.
 """
 
 import re
 from collections import Counter
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import replace
 from datetime import date
-from pathlib import Path
 from typing import Literal
 
-import duckdb
 import pytest
+import recorded
 import sqlglot
+from recorded import Session
 from sqlglot import exp
 from sqlglot.errors import ParseError
 
 from analytics_plan_agent.domain.errors import AnalysisError
 from analytics_plan_agent.domain.models import CompiledQuery, SqlParameter
-from analytics_plan_agent.execution.duckdb_executor import DuckDBExecutor
 from analytics_plan_agent.semantic.catalog import SemanticCatalog
 from analytics_plan_agent.sql import gate_l1, gate_l2, gate_l3
 from analytics_plan_agent.sql.dialects import SqlDialect
@@ -301,7 +300,7 @@ def test_percent_limit_is_rejected(catalog: SemanticCatalog, cap: str) -> None:
     assert rejection(raw(sql), catalog) == L1_PARSE
 
 
-# MINOR 1, verbatim: FLOAT / FLOAT is a FLOAT in DuckDB, so the UNION casts
+# MINOR 1, verbatim: FLOAT / FLOAT is a FLOAT, so the UNION casts
 # one branch implicitly while L2 had typed both quotients as DOUBLE. So does
 # Trino with a REAL quotient.
 MINOR_1 = """WITH u AS (
@@ -365,7 +364,7 @@ _CASTS = [
 ]  # fmt: skip
 
 
-# Type names of DuckDB alone, which the Trino parser does not read.
+# Type names of another engine, which the Trino parser does not read.
 _UNPARSED = {
     f"CAST(x AS {target})"
     for target in ("SIGNED", "LOGICAL", "TIMESTAMP_US", "TIMESTAMP_S", "UBIGINT")
@@ -405,7 +404,7 @@ def _static_type(sql: str, x: str, y: str, dialect: SqlDialect) -> str | None:
 
 
 DIVISION = "IMPLICIT_INTEGER_DIVISION"
-# Where Trino documents another result type than DuckDB binds: it sums integers
+# Where Trino documents another result type than was bound: it sums integers
 # as BIGINT and REAL as REAL, averages REAL and DECIMAL in their own type, and
 # divides exact numerics exactly, as
 # DECIMAL(min(38, p + ys + max(0, ys - xs)), max(xs, ys)).
@@ -450,13 +449,11 @@ def _documented(sql: str, x: str, y: str) -> str | None:
     return _TRINO_UNARY.get((sql, x))
 
 
-def test_static_output_types_match_duckdb() -> None:
-    """Each type L2 assigns is DuckDB's bound type or Trino's documented one."""
-    con = duckdb.connect()
+def test_static_output_types_match_the_bound_types() -> None:
+    """Each type L2 assigns was bound by an engine or is documented by Trino."""
     checked: Counter[str] = Counter()
     for left in _TYPES:
         for right in _TYPES:
-            con.execute(f"CREATE OR REPLACE TABLE t (x {left}, y {right})")
             for sql in _expressions():
                 if sql in _UNPARSED:
                     with pytest.raises(ParseError):
@@ -467,11 +464,9 @@ def test_static_output_types_match_duckdb() -> None:
                 if static is None:
                     assert expected is None, (sql, left, right)
                     continue
-                try:
-                    bound = con.execute(f"DESCRIBE SELECT {sql} FROM t").fetchall()
-                except duckdb.Error:
-                    pytest.fail(f"{sql} on ({left}, {right}) typed {static}")
-                assert static == (expected or bound[0][1]), (sql, left, right)
+                # Fails for an expression that the engine could not bind.
+                bound = recorded.bound_type(sql, left, right)
+                assert static == (expected or bound), (sql, left, right)
                 checked[sql] += 1
     assert checked.total() > 500
     assert {sql: checked[sql] for sql in _expressions()} == _COVERAGE
@@ -514,47 +509,36 @@ def test_static_output_types_follow_each_dialect(
 
 
 # L3 sweep: DESCRIBE calls and probe prefixes ran SQLGlot's regeneration of
-# each CTE rather than the source text DuckDB executes.
+# each CTE rather than the source text a warehouse executes.
 L3_UNION_JOIN = MINOR_1.replace(
     "CAST(COUNT(1) AS FLOAT) / CAST(1 AS FLOAT)",
     "CAST(COUNT(1) AS DOUBLE) / CAST(1 AS DOUBLE)",
 )
-DB = Path("data/generated/ci_small.duckdb")
-
-
-@pytest.fixture
-def db(
-    request: pytest.FixtureRequest, catalog: SemanticCatalog
-) -> Iterator[DuckDBExecutor]:
-    path = DB if DB.exists() else request.getfixturevalue("small_db")
-    executor = DuckDBExecutor(path, catalog)
-    with executor.snapshot():
-        yield executor
 
 
 @BUILDS
 def test_runtime_guard_runs_cte_source_text(
     catalog: SemanticCatalog,
-    db: DuckDBExecutor,
+    session: Session,
     build: Build,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     executed: list[str] = []
-    probe = DuckDBExecutor._probe
+    replay = session._replay
 
     def record(
-        self: DuckDBExecutor, sql: str, params: list[SqlParameter]
-    ) -> list[tuple]:
+        answers: Mapping[str, object], sql: str, params: list[SqlParameter]
+    ) -> object:
         executed.append(sql)
-        return probe(self, sql, params)
+        return replay(answers, sql, params)
 
     def unrendered(*args: object, **kwargs: object) -> str:
         raise AssertionError("a CTE was rendered from the AST")
 
-    monkeypatch.setattr(DuckDBExecutor, "_probe", record)
+    monkeypatch.setattr(session, "_replay", record)
     monkeypatch.setattr(exp.CTE, "sql", unrendered)
     query = build(L3_UNION_JOIN)
-    report = gate_l3.check_query_runtime(query, catalog, db)
+    report = gate_l3.check_query_runtime(query, catalog, session)
     assert report.passed, report.rejection
     template = query.sql_template
     branches = template.split("WITH u AS (")[1].split("), b AS (")[0]

@@ -1,0 +1,18 @@
+{
+ "describe": {
+  "3dc73fdce6dc452a": [["merchant_id", "INTEGER"]],
+  "b2dc5697dbb2571d": [["period_label", "VARCHAR"], ["merchant_category", "VARCHAR"], ["gross_volume", "DECIMAL(38,2)"]],
+  "d410b265db3fc27e": [["merchant_category", "VARCHAR"], ["gross_volume", "DECIMAL(38,2)"]],
+  "e29e72388654a09f": [["merchant_id", "INTEGER"]],
+  "fa83c9ac5ec7f5fb": [["merchant_category", "VARCHAR"], ["gross_volume", "DECIMAL(38,2)"]]
+ },
+ "explain": {
+  "d410b265db3fc27e": {"estimated_scan_bytes": null, "estimated_scan_rows": 8, "has_cross_join": false, "has_implicit_join_cast": false, "has_nested_loop_join": false, "unfiltered_fact_tables": []}
+ },
+ "probes": {
+  "0a4a43d2983fc1b0": [[2, 1]]
+ },
+ "results": {
+  "d410b265db3fc27e": {"column_types": ["VARCHAR", "DECIMAL(38,2)"], "columns": ["merchant_category", "gross_volume"], "row_count": 1, "rows": [{"gross_volume": "720.00", "merchant_category": "retail"}]}
+ }
+}
