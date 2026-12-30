@@ -1,12 +1,10 @@
 UV = uv run --frozen --offline
-DB = data/generated/ci_small.duckdb
-.PHONY: setup init-db lint format typecheck test test-safety eval eval-rule gold doctor hygiene verify
+FIXTURES = data/evals/recorded_executions.json
+SCHEMA_FIXTURE = data/evals/schema_snapshot.json
+.PHONY: setup lint format typecheck test test-safety eval eval-rule gold doctor hygiene verify
 
 setup:
 	uv sync --frozen --dev
-
-init-db:
-	$(UV) analytics-agent init-db --scale small --seed 20260802 --out $(DB)
 
 lint:
 	$(UV) ruff check .
@@ -21,23 +19,23 @@ typecheck:
 hygiene:
 	$(UV) python scripts/check_repo_hygiene.py
 
-test: init-db
+test:
 	$(UV) pytest --cov=analytics_plan_agent --cov-report=term-missing --cov-fail-under=90
 	$(UV) python scripts/check_core_coverage.py
 
-test-safety: init-db
+test-safety:
 	$(UV) pytest tests/safety tests/unit
 
-eval: init-db
-	$(UV) analytics-agent eval --cases data/evals/cases.jsonl --db $(DB) --planner offline
+eval:
+	$(UV) analytics-agent eval --cases data/evals/cases.jsonl --fixtures $(FIXTURES) --planner offline
 
-eval-rule: init-db
-	$(UV) analytics-agent eval --cases data/evals/cases.jsonl --db $(DB) --planner rule
+eval-rule:
+	$(UV) analytics-agent eval --cases data/evals/cases.jsonl --fixtures $(FIXTURES) --planner rule
 
-gold: init-db
-	$(UV) python scripts/build_gold_snapshots.py --db $(DB) --check
+gold:
+	$(UV) python scripts/build_gold_snapshots.py --fixtures $(FIXTURES) --check
 
 doctor:
-	$(UV) analytics-agent doctor --db $(DB)
+	$(UV) analytics-agent doctor --config configs/semantic.yaml --schema-fixture $(SCHEMA_FIXTURE)
 
 verify: lint typecheck hygiene test gold eval eval-rule doctor

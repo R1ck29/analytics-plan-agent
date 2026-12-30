@@ -28,10 +28,9 @@ jobs:
       - run: uv run --frozen --offline ruff format --check .
       - run: uv run --frozen --offline mypy src tests
       - run: uv run --frozen --offline python scripts/check_repo_hygiene.py
-      - run: uv run --frozen --offline analytics-agent init-db --scale small --seed 20260802 --out data/generated/ci_small.duckdb
       - run: uv run --frozen --offline pytest --cov=analytics_plan_agent --cov-report=term-missing --cov-fail-under=90
       - run: uv run --frozen --offline python scripts/check_core_coverage.py
-      - run: uv run --frozen --offline python scripts/build_gold_snapshots.py --db data/generated/ci_small.duckdb --check
-      - run: uv run --frozen --offline analytics-agent eval --cases data/evals/cases.jsonl --db data/generated/ci_small.duckdb --planner offline
-      - run: uv run --frozen --offline analytics-agent eval --cases data/evals/cases.jsonl --db data/generated/ci_small.duckdb --planner rule
-      - run: uv run --frozen --offline analytics-agent doctor --db data/generated/ci_small.duckdb
+      - run: uv run --frozen --offline python scripts/build_gold_snapshots.py --fixtures data/evals/recorded_executions.json --check
+      - run: uv run --frozen --offline analytics-agent eval --cases data/evals/cases.jsonl --fixtures data/evals/recorded_executions.json --planner offline
+      - run: uv run --frozen --offline analytics-agent eval --cases data/evals/cases.jsonl --fixtures data/evals/recorded_executions.json --planner rule
+      - run: uv run --frozen --offline analytics-agent doctor --config configs/semantic.yaml --schema-fixture data/evals/schema_snapshot.json

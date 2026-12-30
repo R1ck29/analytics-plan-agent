@@ -1,4 +1,4 @@
-"""Execution boundary contracts; the DuckDB path is imported from its own module."""
+"""Execution boundary contracts; recorded fixtures stay in their own module."""
 
 from .boundary import (
     AttestationVerifier,

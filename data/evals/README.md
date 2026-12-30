@@ -12,15 +12,21 @@
   normalized question, locale, `as_of_date`, and clarification history.
 - `recorded_raw_sql.jsonl`: fixture SQL drafts for `RecordedRawSqlPlanner`,
   keyed by normalized question, locale, and `as_of_date`.
+- `recorded_executions.json`: what each of the 20 executable cases returned,
+  keyed by query fingerprint: bound types, plan summary, guard probes, result
+  (with its `proof_*` columns) and verifier controls. Values were measured on a
+  fixed-seed synthetic dataset before the project removed its database engine.
+- `schema_snapshot.json`: the column types of that dataset, for `doctor`.
 - `snapshots/`: expected results for executable cases.
 
-Snapshots are produced by `scripts/build_gold_snapshots.py`. That script
-aggregates raw synthetic rows in plain Python and does not use the planner,
-SQL compiler, verifier, comparison engine, or recorded SQL drafts, so the gold values are
-independent of the code under test. Regenerate the snapshots only when you
-intend to change the gold data:
+The snapshots were aggregated from the raw synthetic rows in plain Python,
+without the planner, SQL compiler, verifier, comparison engine, or recorded SQL
+drafts, so the gold values are independent of the code under test. Those rows
+are gone, so the snapshots and recordings are fixed: they can be checked but not
+regenerated. The check opens no database. It recomputes every derived metric and
+comparison with `Decimal`, and requires a recording, with its probes and
+controls, for every executable case and nothing else:
 
 ```bash
-uv run analytics-agent init-db --scale small --seed 20260802 --out data/generated/ci_small.duckdb
-uv run python scripts/build_gold_snapshots.py --help
+uv run python scripts/build_gold_snapshots.py --fixtures data/evals/recorded_executions.json --check
 ```

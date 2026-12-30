@@ -3,7 +3,7 @@
 Legitimate compiler output and structural mutations of it (positional swaps
 across UNION branches, GROUP BY modifiers, nested WITH, aliasing, shadowing,
 duplicate names, BY NAME, literal projections) are all put to the gate. Each
-accepted query is then executed: every join between two CTEs must return at
+accepted query is then measured: every join between two CTEs must return at
 most as many rows as its left relation, i.e. each left row matches at most
 one row on the right. Known bypasses are pinned to their exact error codes.
 """
@@ -12,47 +12,21 @@ from collections.abc import Callable, Iterator
 from dataclasses import replace
 from datetime import date
 from decimal import Decimal
-from pathlib import Path
 
-import duckdb
 import pytest
+import recorded
 import sqlglot
+from recorded import NotBound, Session
 from sqlglot import exp
 from sqlglot.optimizer.scope import Scope, traverse_scope
 
 from analytics_plan_agent.domain.errors import AnalysisError
 from analytics_plan_agent.domain.models import AnalysisPlan, CompiledQuery, SqlParameter
-from analytics_plan_agent.execution.duckdb_executor import DuckDBExecutor, connect
 from analytics_plan_agent.semantic.catalog import SemanticCatalog
 from analytics_plan_agent.sql.compiler import compile_query
 from analytics_plan_agent.sql.dialects import SqlDialect
 from analytics_plan_agent.sql.gate_l3 import _plan_checks, check_query_runtime
 from analytics_plan_agent.sql.safety import check_query
-
-DB = Path("data/generated/ci_small.duckdb")
-
-
-@pytest.fixture(scope="module")
-def db_path(request: pytest.FixtureRequest) -> Path:
-    return DB if DB.exists() else request.getfixturevalue("small_db")
-
-
-@pytest.fixture(scope="module")
-def db(db_path: Path, catalog: SemanticCatalog) -> Iterator[duckdb.DuckDBPyConnection]:
-    """The oracle's own connection, for queries the gate would refuse.
-
-    A failed query aborts the transaction of an executor's snapshot, so the
-    two never share a connection.
-    """
-    with connect(db_path, catalog) as connection:
-        yield connection
-
-
-@pytest.fixture
-def executor(db_path: Path, catalog: SemanticCatalog) -> Iterator[DuckDBExecutor]:
-    executor = DuckDBExecutor(db_path, catalog)
-    with executor.snapshot():
-        yield executor
 
 
 def _literal(param: SqlParameter) -> str:
@@ -72,13 +46,11 @@ def _inline(query: CompiledQuery) -> exp.Select:
     sql = parts[0] + "".join(
         _literal(p) + rest for p, rest in zip(query.params, parts[1:], strict=True)
     )
-    return sqlglot.parse_one(sql, read="duckdb", into=exp.Select)
+    return sqlglot.parse_one(sql, read="trino", into=exp.Select)
 
 
-def _count(con: duckdb.DuckDBPyConnection, query: exp.Select) -> int:
-    row = con.execute(query.sql(dialect="duckdb")).fetchone()
-    assert row is not None
-    return int(row[0])
+def _count(query: exp.Select) -> int:
+    return recorded.count(query.sql(dialect="trino"))
 
 
 def _keys(select: exp.Select, left: str) -> tuple[list[str], list[str]]:
@@ -94,7 +66,6 @@ def _keys(select: exp.Select, left: str) -> tuple[list[str], list[str]]:
 
 
 def _inventory(
-    con: duckdb.DuckDBPyConnection,
     relation: exp.Expression,
     keys: list[str],
     ctes: exp.With | None,
@@ -107,7 +78,7 @@ def _inventory(
     distinct_probe.set(
         "expressions", [sqlglot.parse_one(f"COUNT(DISTINCT ({distinct}))")]
     )
-    return _count(con, probe), _count(con, distinct_probe)
+    return _count(probe), _count(distinct_probe)
 
 
 def _right_filters_left(select: exp.Select, ctes: exp.With | None) -> bool:
@@ -128,7 +99,7 @@ def _right_filters_left(select: exp.Select, ctes: exp.With | None) -> bool:
     )
 
 
-def fan_out(con: duckdb.DuckDBPyConnection, query: CompiledQuery) -> list[str]:
+def fan_out(query: CompiledQuery) -> list[str]:
     """Return every CTE-to-CTE join that can multiply rows of either input.
 
     A right-filtering join (LEFT, or top keys of the left relation) may return
@@ -152,9 +123,9 @@ def fan_out(con: duckdb.DuckDBPyConnection, query: CompiledQuery) -> list[str]:
         left = select.args["from_"].this
         right = select.args["joins"][0].this
         lkeys, rkeys = _keys(select, left.alias_or_name)
-        n_joined = _count(con, joined)
-        n_left, d_left = _inventory(con, left, lkeys, ctes)
-        n_right, d_right = _inventory(con, right, rkeys, ctes)
+        n_joined = _count(joined)
+        n_left, d_left = _inventory(left, lkeys, ctes)
+        n_right, d_right = _inventory(right, rkeys, ctes)
         if _right_filters_left(select, ctes):
             bad = n_joined > n_left or n_right != d_right
         else:
@@ -165,7 +136,7 @@ def fan_out(con: duckdb.DuckDBPyConnection, query: CompiledQuery) -> list[str]:
             )
         if bad:
             found.append(
-                f"{select.sql(dialect='duckdb')[:80]}: joined={n_joined} "
+                f"{select.sql(dialect='trino')[:80]}: joined={n_joined} "
                 f"left={n_left}/{d_left} right={n_right}/{d_right}"
             )
     return found
@@ -270,7 +241,7 @@ def swap_second_branch(i: int, j: int, regroup: bool) -> Mutation:
 def pad_misalign(tree: exp.Select) -> None:
     """Shift the first key one position right in the second UNION branch only.
 
-    Each branch still groups by its own key, but DuckDB aligns by position, so
+    Each branch still groups by its own key, but a warehouse aligns by position, so
     the output key column holds the constant pad for every second-branch row.
     """
     for union in _unions(tree):
@@ -464,14 +435,16 @@ MUTATIONS: dict[str, Mutation] = {
 def mutants(catalog: SemanticCatalog) -> Iterator[tuple[str, CompiledQuery]]:
     for plan_id, plan in PLANS.items():
         legit = compile_query(plan, catalog)
-        original = sqlglot.parse_one(legit.sql_template, read="trino")
+        dialect = catalog.dialect.value
+        original = sqlglot.parse_one(legit.sql_template, read=dialect)
         for name, mutate in MUTATIONS.items():
             tree = original.copy()
             assert isinstance(tree, exp.Select)
             mutate(tree)
             if name != "identity" and tree == original:
                 continue
-            sql = tree.sql(dialect="trino")
+            # Generated Hive SQL may not read back, so the compiler's own text stays.
+            sql = legit.sql_template if name == "identity" else tree.sql(dialect)
             yield f"{plan_id}/{name}", legit.model_copy(update={"sql_template": sql})
 
 
@@ -484,9 +457,7 @@ def _verdict(query: CompiledQuery, catalog: SemanticCatalog) -> str | None:
     return None
 
 
-def test_accepted_queries_never_fan_out(
-    catalog: SemanticCatalog, db: duckdb.DuckDBPyConnection
-) -> None:
+def test_accepted_queries_never_fan_out(catalog: SemanticCatalog) -> None:
     accepted: list[str] = []
     rejected: list[str] = []
     violations: list[str] = []
@@ -497,9 +468,9 @@ def test_accepted_queries_never_fan_out(
             continue
         accepted.append(case)
         try:
-            found = fan_out(db, query)
-        except duckdb.Error:
-            # A query DuckDB cannot bind returns no rows at all.
+            found = fan_out(query)
+        except NotBound:
+            # A query that cannot be bound returns no rows at all.
             assert not case.endswith("/identity"), case
             continue
         probed += 1
@@ -511,6 +482,23 @@ def test_accepted_queries_never_fan_out(
     }
     assert len(accepted) > len(PLANS) and probed >= len(PLANS)
     assert len(rejected) > len(PLANS)
+
+
+@pytest.mark.parametrize("dialect", [SqlDialect.HIVE, SqlDialect.DATABRICKS])
+def test_no_dialect_accepts_a_mutation_that_trino_refuses(
+    catalog: SemanticCatalog, dialect: SqlDialect
+) -> None:
+    """The measured oracle covers Trino, so no other dialect may accept more."""
+    target = replace(catalog, raw={**catalog.raw, "dialect": dialect.value})
+    measured = {c for c, q in mutants(catalog) if _verdict(q, catalog) is None}
+    verdicts = {c: (_verdict(q, target), q) for c, q in mutants(target)}
+    accepted = {c for c, (verdict, _) in verdicts.items() if verdict is None}
+    assert {f"{p}/identity" for p in PLANS} <= accepted
+    assert len(verdicts) - len(accepted) > len(PLANS)
+    for case in accepted - measured:
+        # SQLGlot lifts a nested WITH to the top for these dialects.
+        assert case.endswith("/nested-with"), case
+        assert verdicts[case][1].sql_template.count("WITH ") == 1, case
 
 
 JOINED_PLANS = [p for p in PLANS if p.startswith(("period_compare", "summary-conv"))]
@@ -749,7 +737,6 @@ def _query(
 )
 def test_review_repros_rejected(
     catalog: SemanticCatalog,
-    db: duckdb.DuckDBPyConnection,
     sql: str,
     params: list[SqlParameter],
     detail: str,
@@ -759,7 +746,7 @@ def test_review_repros_rejected(
     assert _verdict(query, catalog) == detail
     if fans_out:
         # The oracle observes the multiplication the gate refused to run.
-        assert fan_out(db, query)
+        assert fan_out(query)
 
 
 # R4 review repros, verbatim. Each passed the v1 name-only gate and fans out.
@@ -831,8 +818,7 @@ R4 = [
 )
 def test_r4_repros_rejected_by_every_layer(
     catalog: SemanticCatalog,
-    executor: DuckDBExecutor,
-    db: duckdb.DuckDBPyConnection,
+    session: Session,
     sql: str,
     params: list[SqlParameter],
     runtime: str,
@@ -845,24 +831,22 @@ def test_r4_repros_rejected_by_every_layer(
     assert static.value.details == "UNCLASSIFIABLE_GRAIN"
     assert static.value.rejection and static.value.rejection.layer == "L4"
     # L3 on its own, as if the static gate had been bypassed.
-    report = check_query_runtime(query, catalog, executor)
+    report = check_query_runtime(query, catalog, session)
     assert not report.passed and report.rejection is not None
     assert report.rejection.reason_code == runtime
     assert report.rejection.layer == "L3"
     if cast:
-        summary = executor.explain_query(sql, params)
+        summary = session.explain_query(sql, params)
         assert summary.has_implicit_join_cast
         with pytest.raises(AnalysisError, match="IMPLICIT_JOIN_CAST"):
             _plan_checks(summary, catalog.raw["policies"])
     # The improved oracle sees the multiplication, including the swapped sides.
-    assert fan_out(db, query)
+    assert fan_out(query)
 
 
-def test_oracle_catches_fan_out_on_either_side(
-    db: duckdb.DuckDBPyConnection,
-) -> None:
-    original = fan_out(db, _query(R4_DATE_TRUNC_VARCHAR, SCAN + SCAN + [LIMIT]))
-    swapped = fan_out(db, _query(R4_DATE_TRUNC_VARCHAR_SWAPPED, SCAN + SCAN + [LIMIT]))
+def test_oracle_catches_fan_out_on_either_side() -> None:
+    original = fan_out(_query(R4_DATE_TRUNC_VARCHAR, SCAN + SCAN + [LIMIT]))
+    swapped = fan_out(_query(R4_DATE_TRUNC_VARCHAR_SWAPPED, SCAN + SCAN + [LIMIT]))
     assert "joined=3 left=1/1 right=3/3" in original[0]
     # n_joined == n_left here; only min(n_left, n_right) exposes it.
     assert "joined=3 left=3/3 right=1/1" in swapped[0]

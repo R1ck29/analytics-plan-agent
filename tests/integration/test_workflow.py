@@ -5,16 +5,24 @@ from unittest.mock import patch
 
 import pytest
 import yaml
+from recorded import Session, warehouse
 
 from analytics_plan_agent.config import resource
 from analytics_plan_agent.domain.errors import AnalysisError
+from analytics_plan_agent.execution.boundary import ExecutionMode
+from analytics_plan_agent.execution.executor import PlanOnlyExecutor
+from analytics_plan_agent.execution.fixtures import (
+    FixtureAttestationVerifier,
+    FixtureMetadataProvider,
+)
 from analytics_plan_agent.execution.inspector import (
     AggregateSample,
     ColumnProfile,
     DataInspectorProtocol,
-    DuckDBDataInspector,
     SchemaSnapshot,
+    WarehouseDataInspector,
 )
+from analytics_plan_agent.interfaces.reports import write_report
 from analytics_plan_agent.llm.base import RawSqlPlannerInput, RawSqlPlannerResult
 from analytics_plan_agent.observability.redaction import redact
 from analytics_plan_agent.orchestration.planner_context import (
@@ -27,14 +35,24 @@ from analytics_plan_agent.semantic.catalog import SemanticCatalog
 from analytics_plan_agent.sql.gate_models import RawSqlDraft
 
 
-def test_planning_never_connects(tmp_path: Path) -> None:
-    workflow = Workflow(tmp_path / "absent.duckdb", root=tmp_path)
-    with (
-        patch("duckdb.connect", side_effect=AssertionError),
-        patch.object(socket.socket, "connect", side_effect=AssertionError),
-    ):
+@pytest.fixture
+def inspector(
+    session: Session,
+    fixture_metadata: FixtureMetadataProvider,
+    catalog: SemanticCatalog,
+) -> WarehouseDataInspector:
+    return WarehouseDataInspector(session, fixture_metadata, catalog)
+
+
+@pytest.mark.parametrize("ready", ["awaiting_approval", "plan_only"])
+def test_planning_never_connects(
+    tmp_path: Path, catalog: SemanticCatalog, ready: str
+) -> None:
+    executor = warehouse(catalog) if ready == "awaiting_approval" else None
+    workflow = Workflow(executor=executor, root=tmp_path)
+    with patch.object(socket.socket, "connect", side_effect=AssertionError):
         for question, status in [
-            ("Show sessions last month.", "awaiting_approval"),
+            ("Show sessions last month.", ready),
             ("show sessions", "clarification"),
             ("Forecast transactions in 2026-08.", "unsupported"),
             ("DROP TABLE sample", "rejected"),
@@ -48,6 +66,7 @@ def test_planning_never_connects(tmp_path: Path) -> None:
         assert a.error_code == "CLARIFICATION_LIMIT_REACHED"
         with pytest.raises(AnalysisError, match="CLARIFICATION_NOT_PENDING"):
             workflow.clarify(a.run_id, "Q2 2026")
+    assert workflow.executor.db_calls == 0
 
 
 def test_redaction_and_metadata(tmp_path: Path) -> None:
@@ -65,25 +84,25 @@ def test_redaction_and_metadata(tmp_path: Path) -> None:
     assert redact(secret) == "[redacted]"
 
 
-def test_changed_manifest_cannot_execute(tmp_path: Path) -> None:
-    workflow = Workflow(root=tmp_path)
+def test_changed_manifest_cannot_execute(
+    tmp_path: Path, catalog: SemanticCatalog
+) -> None:
+    workflow = Workflow(executor=warehouse(catalog), root=tmp_path)
     a = workflow.plan("Show sessions last month.")
     workflow.approve(a.run_id)
     path = tmp_path / "runs" / a.run_id / "manifest.json"
     data = json.loads(path.read_text(encoding="utf-8"))
     data["artifact"]["query"]["query_fingerprint"] = "0" * 16
     path.write_text(json.dumps(data), encoding="utf-8")
-    with (
-        patch("duckdb.connect", side_effect=AssertionError),
-        pytest.raises(AnalysisError, match="APPROVAL_REQUIRED"),
-    ):
+    with pytest.raises(AnalysisError, match="APPROVAL_REQUIRED"):
         workflow.execute(a.run_id)
+    assert workflow.executor.db_calls == 0
 
 
 def test_read_only_snapshot_and_report_anomalies(
-    tmp_path: Path, small_db: Path
+    tmp_path: Path, catalog: SemanticCatalog
 ) -> None:
-    flow = Workflow(small_db, root=tmp_path)
+    flow = Workflow(executor=warehouse(catalog), root=tmp_path)
     with patch.object(socket.socket, "connect", side_effect=AssertionError):
         a = flow.plan("Compare subscriptions transactions for H1 2026 versus H1 2025.")
         flow.approve(a.run_id)
@@ -91,6 +110,137 @@ def test_read_only_snapshot_and_report_anomalies(
     assert a.status == "succeeded" and a.comparisons[0].growth_rate is None
     assert "ZERO_REFERENCE" in {w.code for w in a.warnings}
     assert a.result and not any(c.startswith("proof_") for c in a.result.columns)
+
+
+UNPROVEN = ["MODE_NOT_AUTO_EXEC", "ATTESTATION_MISSING", "VERIFIER_MISSING"]
+
+
+def test_a_workflow_only_plans_by_default(tmp_path: Path) -> None:
+    flow = Workflow(root=tmp_path)
+    assert isinstance(flow.executor, PlanOnlyExecutor)
+    for a in (
+        flow.plan("Show sessions last month."),
+        flow.plan_raw_sql("Show transactions by channel.", _Drafts(SAFE)),
+    ):
+        assert (a.status, a.error_code, a.db_calls) == ("plan_only", None, 0)
+        assert a.query is not None and a.result is None
+        assert a.execution_mode is ExecutionMode.PLAN_ONLY
+        assert a.boundary_unverified_reasons == UNPROVEN
+        for step in (flow.approve, flow.execute, flow.cancel):
+            with pytest.raises(AnalysisError, match="APPROVAL_REQUIRED"):
+                step(a.run_id)
+        assert not (tmp_path / "runs" / a.run_id / "approval.json").exists()
+
+
+def test_a_proven_boundary_is_recorded_with_the_offer(
+    tmp_path: Path, catalog: SemanticCatalog
+) -> None:
+    flow = Workflow(executor=warehouse(catalog), root=tmp_path)
+    a = flow.plan("Show sessions last month.")
+    assert a.status == "awaiting_approval" and a.boundary_unverified_reasons == []
+    assert a.execution_mode is ExecutionMode.AUTO_EXEC_ENABLED
+
+
+@pytest.mark.parametrize("raw_sql", [False, True])
+@pytest.mark.parametrize("lapse", ["before", "during"])
+def test_an_approved_run_is_withheld_when_the_boundary_lapses(
+    tmp_path: Path,
+    catalog: SemanticCatalog,
+    monkeypatch: pytest.MonkeyPatch,
+    raw_sql: bool,
+    lapse: str,
+) -> None:
+    """The approval stays unspent and nothing reaches the warehouse."""
+    executor = warehouse(catalog)
+    flow = Workflow(executor=executor, root=tmp_path)
+    a = (
+        flow.plan_raw_sql("Show transactions by channel.", _Drafts(SAFE))
+        if raw_sql
+        else flow.plan("Show sessions last month.")
+    )
+    flow.approve(a.run_id)
+    approval = tmp_path / "runs" / a.run_id / "approval.json"
+    token = approval.read_bytes()
+    executor.boundary = executor.boundary.model_copy(update={"attestation": None})
+    if lapse == "during":  # The workflow's own check still saw a proven boundary.
+        monkeypatch.setattr(
+            "analytics_plan_agent.orchestration.workflow.unmet_boundary",
+            lambda *_: [],
+        )
+    done = flow.execute(a.run_id)
+    assert (done.status, done.error_code) == ("plan_only", "BOUNDARY_UNVERIFIED")
+    assert done.execution_mode is ExecutionMode.PLAN_ONLY
+    assert "ATTESTATION_MISSING" in " ".join(done.boundary_unverified_reasons)
+    assert done.db_calls == executor.db_calls == 0 and done.result is None
+    assert approval.read_bytes() == token
+
+
+@pytest.mark.parametrize("raw_sql", [False, True])
+def test_a_boundary_that_lapses_mid_run_reports_the_calls_already_made(
+    tmp_path: Path,
+    catalog: SemanticCatalog,
+    monkeypatch: pytest.MonkeyPatch,
+    raw_sql: bool,
+) -> None:
+    executor = warehouse(catalog)
+    flow = Workflow(executor=executor, root=tmp_path)
+    a = (
+        flow.plan_raw_sql("Show transactions by channel.", _Drafts(SAFE))
+        if raw_sql
+        else flow.plan("Show gross volume for Q2 2026.")
+    )
+    flow.approve(a.run_id)
+
+    def lapsed(*_: object) -> None:
+        raise AnalysisError("BOUNDARY_UNVERIFIED", "ATTESTATION_EXPIRED")
+
+    monkeypatch.setattr(executor, "verify", lapsed)  # The query has run by now.
+    done = flow.execute(a.run_id)
+    assert (done.status, done.error_code) == ("plan_only", "BOUNDARY_UNVERIFIED")
+    assert done.result is None
+    assert done.db_calls == executor.db_calls > 0
+
+
+def test_the_preview_shows_the_limits_of_the_boundary(
+    tmp_path: Path, catalog: SemanticCatalog
+) -> None:
+    """An executor may run under tighter limits than the catalog policy."""
+    executor = warehouse(catalog)
+    limits = executor.boundary.limits.model_copy(
+        update={
+            "max_scan_bytes": 1000,
+            "max_result_rows": 5,
+            "max_result_bytes": 600,
+            "query_timeout_seconds": 7,
+        }
+    )
+    verifier = FixtureAttestationVerifier()
+    executor.boundary = verifier.attest(catalog, limits=limits)
+    executor.attestation_verifier = verifier
+    flow = Workflow(executor=executor, root=tmp_path)
+    a = flow.show(flow.plan("Show sessions last month.").run_id)
+    assert a.status == "awaiting_approval" and a.execution_limits == limits
+    write_report(a, catalog, "md", tmp_path / "preview.md")
+    preview = (tmp_path / "preview.md").read_text(encoding="utf-8")
+    for line in (
+        "Maximum scanned bytes: 1000",
+        "Maximum result rows: 5",
+        "Maximum result bytes: 600",
+        "Query timeout (seconds): 7",
+    ):
+        assert line in preview
+
+
+def test_an_attestation_for_another_policy_does_not_enable_execution(
+    tmp_path: Path, catalog: SemanticCatalog
+) -> None:
+    raw = yaml.safe_load(resource("configs/semantic.yaml").read_text())
+    raw["policies"]["max_result_rows"] = 100
+    config = tmp_path / "semantic.yaml"
+    config.write_text(yaml.safe_dump(raw), encoding="utf-8")
+    flow = Workflow(executor=warehouse(catalog), root=tmp_path, config=config)
+    a = flow.plan("Show sessions last month.")
+    assert a.status == "plan_only" and a.boundary_unverified_reasons
 
 
 class _Drafts:
@@ -149,10 +299,12 @@ SAFE = (
 UNSAFE = f"SELECT f.user_id, COUNT(1) AS n {TXN} GROUP BY 1 LIMIT 10"
 
 
-def test_raw_sql_planning_is_static_and_repairs_once(tmp_path: Path) -> None:
-    workflow = Workflow(tmp_path / "absent.duckdb", root=tmp_path)
+def test_raw_sql_planning_is_static_and_repairs_once(
+    tmp_path: Path, catalog: SemanticCatalog
+) -> None:
+    workflow = Workflow(executor=warehouse(catalog), root=tmp_path)
     planner = _Drafts(UNSAFE, SAFE)
-    with patch("duckdb.connect", side_effect=AssertionError):
+    with patch.object(socket.socket, "connect", side_effect=AssertionError):
         a = workflow.plan_raw_sql("Show transactions by channel.", planner)
         assert (a.status, a.db_calls) == ("awaiting_approval", 0)
         assert a.query and a.query.origin == "raw_sql" and a.plan is None
@@ -169,13 +321,14 @@ def test_raw_sql_planning_is_static_and_repairs_once(tmp_path: Path) -> None:
             "rejected",
             "UNSAFE_INPUT_REJECTED",
         )
+    assert workflow.executor.db_calls == 0
 
 
 def test_raw_sql_context_trace_records_full_exemplars_and_no_inspector(
     tmp_path: Path,
 ) -> None:
     planner = _Drafts(SAFE)
-    artifact = Workflow(tmp_path / "absent.duckdb", root=tmp_path).plan_raw_sql(
+    artifact = Workflow(root=tmp_path).plan_raw_sql(
         "Show transactions by channel.", planner
     )
 
@@ -197,15 +350,15 @@ def test_raw_sql_context_trace_records_full_exemplars_and_no_inspector(
 def test_raw_sql_context_trace_drops_whole_exemplars_at_budget_boundary(
     tmp_path: Path,
 ) -> None:
-    baseline = Workflow(tmp_path / "absent.duckdb", root=tmp_path).plan_raw_sql(
+    baseline = Workflow(root=tmp_path).plan_raw_sql(
         "Show transactions by channel.", _Drafts(SAFE)
     )
     assert baseline.context_trace is not None
     first_size = baseline.context_trace.items[0].char_count
     planner = _Drafts(SAFE)
-    artifact = Workflow(
-        tmp_path / "absent.duckdb", root=tmp_path, context_budget_chars=first_size
-    ).plan_raw_sql("Show transactions by channel.", planner)
+    artifact = Workflow(root=tmp_path, context_budget_chars=first_size).plan_raw_sql(
+        "Show transactions by channel.", planner
+    )
 
     trace = artifact.context_trace
     assert trace is not None and trace.budget_chars == first_size
@@ -220,10 +373,9 @@ def test_raw_sql_context_trace_drops_whole_exemplars_at_budget_boundary(
 
 
 def test_raw_sql_context_trace_records_actual_inspector_calls(
-    tmp_path: Path, small_db: Path
+    tmp_path: Path, catalog: SemanticCatalog, inspector: WarehouseDataInspector
 ) -> None:
-    workflow = Workflow(small_db, root=tmp_path)
-    inspector = DuckDBDataInspector(small_db, workflow.catalog)
+    workflow = Workflow(executor=warehouse(catalog), root=tmp_path)
     planner = _InspectingDrafts(SAFE)
     artifact = workflow.plan_raw_sql(
         "Show transactions by channel.", planner, inspector=inspector
@@ -279,13 +431,12 @@ def test_raw_sql_context_trace_records_actual_inspector_calls(
 
 
 def test_raw_sql_context_trace_fails_closed_when_inspector_payload_does_not_fit(
-    tmp_path: Path, small_db: Path
+    tmp_path: Path, inspector: WarehouseDataInspector
 ) -> None:
-    baseline_flow = Workflow(small_db, root=tmp_path)
-    baseline = baseline_flow.plan_raw_sql(
+    baseline = Workflow(root=tmp_path).plan_raw_sql(
         "Show transactions by channel.",
         _InspectingDrafts(SAFE),
-        inspector=DuckDBDataInspector(small_db, baseline_flow.catalog),
+        inspector=inspector,
     )
     assert baseline.context_trace is not None
     exemplar_size = sum(
@@ -299,14 +450,13 @@ def test_raw_sql_context_trace_fails_closed_when_inspector_payload_does_not_fit(
         if item.kind == "inspector"
     )
     workflow = Workflow(
-        small_db,
         root=tmp_path,
         context_budget_chars=exemplar_size + inspector_size - 1,
     )
     artifact = workflow.plan_raw_sql(
         "Show transactions by channel.",
         _InspectingDrafts(SAFE),
-        inspector=DuckDBDataInspector(small_db, workflow.catalog),
+        inspector=inspector,
     )
 
     assert (artifact.status, artifact.error_code) == (
@@ -348,14 +498,17 @@ class _SwallowingDrafts(_Drafts):
 
 
 def test_inspector_over_budget_stays_failed_when_planner_swallows_error(
-    tmp_path: Path, small_db: Path
+    tmp_path: Path,
+    session: Session,
+    fixture_metadata: FixtureMetadataProvider,
+    catalog: SemanticCatalog,
 ) -> None:
-    baseline_flow = Workflow(small_db, root=tmp_path)
-    baseline = baseline_flow.plan_raw_sql(
+    baseline = Workflow(root=tmp_path).plan_raw_sql(
         "Show transactions by channel.",
         _InspectingDrafts(SAFE),
-        inspector=DuckDBDataInspector(small_db, baseline_flow.catalog),
+        inspector=WarehouseDataInspector(session, fixture_metadata, catalog),
     )
+    probed = session.db_calls
     assert baseline.context_trace is not None
     sizes = {item.id: item.char_count for item in baseline.context_trace.items}
     exemplar_size = sum(
@@ -369,10 +522,8 @@ def test_inspector_over_budget_stays_failed_when_planner_swallows_error(
     )
     # The budget fits every later inspector call, but not describe_schema.
     assert later_size < sizes["describe_schema"]
-    workflow = Workflow(
-        small_db, root=tmp_path, context_budget_chars=exemplar_size + later_size
-    )
-    inspector = DuckDBDataInspector(small_db, workflow.catalog)
+    workflow = Workflow(root=tmp_path, context_budget_chars=exemplar_size + later_size)
+    inspector = WarehouseDataInspector(session, fixture_metadata, catalog)
     planner = _SwallowingDrafts(SAFE)
     artifact = workflow.plan_raw_sql(
         "Show transactions by channel.", planner, inspector=inspector
@@ -391,8 +542,9 @@ def test_inspector_over_budget_stays_failed_when_planner_swallows_error(
     assert [(i.id, i.char_count, i.truncated) for i in inspector_items] == [
         ("describe_schema", 0, True)
     ]
-    # The latch refuses later deliveries before they reach the database.
+    # The latch refuses later deliveries before they reach the warehouse.
     assert artifact.db_calls == inspector.calls_used == 1
+    assert session.db_calls == probed > 0
     with pytest.raises(AnalysisError, match="APPROVAL_REQUIRED"):
         workflow.approve(artifact.run_id)
 
@@ -403,37 +555,41 @@ def test_workflow_rejects_invalid_context_budget_at_construction(
 ) -> None:
     with pytest.raises(AnalysisError, match="INVALID_CONTEXT_BUDGET"):
         Workflow(
-            tmp_path / "absent.duckdb",
             root=tmp_path,
             context_budget_chars=budget,  # type: ignore[arg-type]
         )
 
 
 def test_tracing_inspector_delegates_calls_used(
-    small_db: Path, catalog: SemanticCatalog
+    inspector: WarehouseDataInspector,
 ) -> None:
-    inner = DuckDBDataInspector(small_db, catalog)
-    traced = TracingInspector(inner, ContextPacker(DEFAULT_CONTEXT_BUDGET_CHARS))
+    traced = TracingInspector(inspector, ContextPacker(DEFAULT_CONTEXT_BUDGET_CHARS))
     assert traced.calls_used == 0
     traced.describe_schema()
-    assert traced.calls_used == inner.calls_used == 1
+    assert traced.calls_used == inspector.calls_used == 1
 
 
 def test_legacy_manifest_without_context_trace_loads(tmp_path: Path) -> None:
-    workflow = Workflow(tmp_path / "absent.duckdb", root=tmp_path)
+    workflow = Workflow(root=tmp_path)
     artifact = workflow.plan_raw_sql("Show transactions by channel.", _Drafts(SAFE))
     manifest = tmp_path / "runs" / artifact.run_id / "manifest.json"
     data = json.loads(manifest.read_text(encoding="utf-8"))
     del data["artifact"]["context_trace"]
+    del data["artifact"]["execution_limits"]
     manifest.write_text(json.dumps(data), encoding="utf-8")
 
-    assert workflow.show(artifact.run_id).context_trace is None
+    legacy = workflow.show(artifact.run_id)
+    assert legacy.context_trace is None
+    write_report(legacy, workflow.catalog, "md", tmp_path / "legacy.md")
+    assert "Limits: not recorded" in (tmp_path / "legacy.md").read_text(
+        encoding="utf-8"
+    )
 
 
 def test_raw_sql_execution_is_guarded_and_verified(
-    tmp_path: Path, small_db: Path
+    tmp_path: Path, catalog: SemanticCatalog
 ) -> None:
-    workflow = Workflow(small_db, root=tmp_path)
+    workflow = Workflow(executor=warehouse(catalog), root=tmp_path)
     a = workflow.plan_raw_sql("Show transactions by channel.", _Drafts(SAFE))
     workflow.approve(a.run_id)
     done = workflow.execute(a.run_id)
@@ -445,9 +601,9 @@ def test_raw_sql_execution_is_guarded_and_verified(
 
 @pytest.mark.parametrize("tamper", ["sql", "fingerprint"])
 def test_raw_sql_execution_rejects_tampered_manifest(
-    tmp_path: Path, small_db: Path, tamper: str
+    tmp_path: Path, catalog: SemanticCatalog, tamper: str
 ) -> None:
-    workflow = Workflow(small_db, root=tmp_path)
+    workflow = Workflow(executor=warehouse(catalog), root=tmp_path)
     a = workflow.plan_raw_sql("Show transactions by channel.", _Drafts(SAFE))
     workflow.approve(a.run_id)
     manifest = tmp_path / "runs" / a.run_id / "manifest.json"
@@ -470,13 +626,15 @@ def test_raw_sql_execution_rejects_tampered_manifest(
 
 
 def test_raw_sql_runtime_rejection_records_gate_evidence(
-    tmp_path: Path, small_db: Path
+    tmp_path: Path,
 ) -> None:
     raw = yaml.safe_load(resource("configs/semantic.yaml").read_text())
     raw["policies"]["max_estimated_scan_rows"] = 1
     config = tmp_path / "semantic.yaml"
     config.write_text(yaml.safe_dump(raw), encoding="utf-8")
-    workflow = Workflow(small_db, root=tmp_path, config=config)
+    workflow = Workflow(
+        executor=warehouse(SemanticCatalog.load(config)), root=tmp_path, config=config
+    )
     a = workflow.plan_raw_sql("Show transactions by channel.", _Drafts(SAFE))
     workflow.approve(a.run_id)
     done = workflow.execute(a.run_id)

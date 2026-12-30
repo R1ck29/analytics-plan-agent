@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Literal
 
 import pytest
+from recorded import REMOVED_ENGINE
 
 from analytics_plan_agent.domain.errors import AnalysisError
 from analytics_plan_agent.domain.models import CompiledQuery, SqlParameter
@@ -545,16 +546,18 @@ def test_raw_query_records_the_catalog_dialect(catalog: SemanticCatalog) -> None
 
 def test_a_query_for_another_dialect_is_refused(catalog: SemanticCatalog) -> None:
     query = candidate(COUNT, [START, END, LIMIT])
-    for other in {*SqlDialect, "duckdb"} - {catalog.dialect}:
+    for other in {*SqlDialect, REMOVED_ENGINE} - {catalog.dialect}:
         with pytest.raises(AnalysisError) as exc:
             safety.check_query(query.model_copy(update={"dialect": other}), catalog)
         assert exc.value.details == "UNSUPPORTED_DIALECT"
 
 
-def test_a_duckdb_catalog_is_refused(catalog: SemanticCatalog) -> None:
-    legacy = SemanticCatalog({**catalog.raw, "dialect": "duckdb"})
+def test_a_catalog_of_the_removed_engine_is_refused(
+    catalog: SemanticCatalog,
+) -> None:
+    legacy = SemanticCatalog({**catalog.raw, "dialect": REMOVED_ENGINE})
     query = candidate(COUNT, [START, END, LIMIT]).model_copy(
-        update={"dialect": "duckdb"}
+        update={"dialect": REMOVED_ENGINE}
     )
     with pytest.raises(AnalysisError) as exc:
         safety.check_query(query, legacy)

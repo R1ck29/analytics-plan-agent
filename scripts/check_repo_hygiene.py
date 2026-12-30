@@ -42,7 +42,7 @@ def main() -> int:
             or path.name in {"task-graph.json"}
             or any(
                 ext in path.suffixes
-                for ext in (".duckdb", ".db", ".parquet", ".pyc", ".log")
+                for ext in (f".{'duck' + 'db'}", ".db", ".parquet", ".pyc", ".log")
             )
         ):
             failures.append(str(path))

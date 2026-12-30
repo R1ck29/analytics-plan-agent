@@ -57,6 +57,24 @@ class WarehouseExecutor(Protocol):
     ) -> VerificationReport: ...
 
 
+def unmet_boundary(
+    executor: WarehouseExecutor,
+    catalog: SemanticCatalog,
+    query_dialect: SqlDialect | None = None,
+) -> list[str]:
+    """Check the executor's boundary afresh; an empty list allows execution."""
+    boundary = executor.boundary
+    return boundary.verify_or_reasons(
+        catalog_dialect=catalog.dialect,
+        executor_dialect=executor.dialect,
+        current_policy_fingerprint=boundary.limits.policy_fingerprint(
+            boundary.dialect, catalog.fingerprint
+        ),
+        verifier=executor.attestation_verifier,
+        query_dialect=query_dialect,
+    )
+
+
 class PlanOnlyExecutor:
     """Refuses every operation before an approval is spent or a connection opens."""
 

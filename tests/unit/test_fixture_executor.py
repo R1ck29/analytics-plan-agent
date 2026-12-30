@@ -13,6 +13,7 @@ from time import monotonic, sleep
 from typing import Any, Literal
 
 import pytest
+from recorded import REMOVED_ENGINE
 
 import analytics_plan_agent
 from analytics_plan_agent.config import resource
@@ -35,7 +36,7 @@ from analytics_plan_agent.execution.fixtures import (
 )
 from analytics_plan_agent.execution.metadata import ColumnMetadata
 from analytics_plan_agent.interfaces.evaluation import evaluate
-from analytics_plan_agent.orchestration import workflow
+from analytics_plan_agent.orchestration.workflow import Workflow
 from analytics_plan_agent.semantic.catalog import SemanticCatalog
 from analytics_plan_agent.sql.compiler import compile_query
 from analytics_plan_agent.sql.dialects import SqlDialect
@@ -97,18 +98,13 @@ def replace_recording(
 
 @pytest.mark.parametrize("planner", ["offline", "rule"])
 def test_all_forty_cases_replay_without_a_database(
-    monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
+    catalog: SemanticCatalog,
     recordings: Recordings,
     planner: Literal["offline", "rule"],
 ) -> None:
-    def replay(_: Path, catalog: SemanticCatalog) -> FixtureWarehouseExecutor:
-        return proven(catalog, recordings)
-
-    monkeypatch.setattr(workflow, "DuckDBExecutor", replay)
-    flow = workflow.Workflow(
-        db=tmp_path / "absent", planner=planner, root=tmp_path / "artifacts"
-    )
+    executor = proven(catalog, recordings)
+    flow = Workflow(planner, tmp_path / "artifacts", executor=executor)
     report = evaluate(flow, CASES, tmp_path / "summary.json")
 
     assert [c for c in report["cases"] if not c["passed"]] == []
@@ -765,7 +761,8 @@ def test_the_package_never_imports_the_tests() -> None:
             elif isinstance(node, ast.ImportFrom):
                 imported.add(node.module or "")
     assert "pydantic" in imported
-    assert not {name for name in imported if name.split(".")[0] == "tests"}
+    test_modules = {"tests", "conftest", "recorded"}
+    assert not test_modules & {name.split(".")[0] for name in imported}
 
 
 @pytest.mark.parametrize(
@@ -773,7 +770,8 @@ def test_the_package_never_imports_the_tests() -> None:
     [
         ("interfaces.cli", "analytics_plan_agent.execution.fixtures"),
         ("execution", "analytics_plan_agent.execution.fixtures"),
-        ("execution.fixtures", "duckdb"),
+        ("execution.fixtures", REMOVED_ENGINE),
+        ("interfaces.cli", REMOVED_ENGINE),
     ],
 )
 def test_fixtures_stay_apart_from_production_and_the_database(

@@ -1,6 +1,6 @@
 """Gate v2 G3 cross-family review repros, pinned verbatim, plus their siblings.
 
-The G3 class: in DuckDB's FROM-first syntax SQLGlot attaches every join to the
+The G3 class: in a FROM-first query SQLGlot attaches every join to the
 leading Table rather than to the SELECT, so each analyzer reading
 ``select.args["joins"]`` saw no join at all. Each repro passed the static and
 runtime gates and executed before its fix.
@@ -8,18 +8,16 @@ runtime gates and executed before its fix.
 
 import pytest
 import sqlglot
+from recorded import Session
 from sqlglot import exp
-from test_review_g2 import BUILDS, Build, compiled, db, refused_in, rejection
+from test_review_g2 import BUILDS, Build, compiled, refused_in, rejection
 
 from analytics_plan_agent.domain.errors import AnalysisError
-from analytics_plan_agent.execution.duckdb_executor import DuckDBExecutor
 from analytics_plan_agent.semantic.catalog import SemanticCatalog
 from analytics_plan_agent.sql import gate_l2, gate_l3
 from analytics_plan_agent.sql.dialects import SqlDialect
 from analytics_plan_agent.sql.gate_models import GateRejection, RawSqlDraft
 from analytics_plan_agent.sql.safety import build_raw_query, check_query_static
-
-__all__ = ["db"]  # The snapshot fixture, shared with the G2 suite.
 
 DETACHED = ("UNSAFE_JOIN", "L1")
 
@@ -128,9 +126,9 @@ def test_detached_joins_in_raw_drafts_are_rejected(
 @BUILDS
 @pytest.mark.parametrize("sql", REPROS.values(), ids=list(REPROS))
 def test_runtime_guard_rejects_detached_joins(
-    catalog: SemanticCatalog, db: DuckDBExecutor, build: Build, sql: str
+    catalog: SemanticCatalog, session: Session, build: Build, sql: str
 ) -> None:
-    report = gate_l3.check_query_runtime(build(sql), catalog, db)
+    report = gate_l3.check_query_runtime(build(sql), catalog, session)
     assert not report.passed
     assert report.probes_executed == 0
     assert report.rejection is not None
@@ -170,14 +168,14 @@ def test_runtime_join_planner_fails_closed_on_detached_joins(sql: str) -> None:
 
 @BUILDS
 def test_from_first_without_a_join_still_passes(
-    catalog: SemanticCatalog, db: DuckDBExecutor, build: Build
+    catalog: SemanticCatalog, session: Session, build: Build
 ) -> None:
     sql = """FROM fact_transactions AS f
 SELECT f.channel, COUNT(1) AS n
 WHERE f.txn_date >= DATE '2026-04-01' AND f.txn_date < DATE '2026-07-01'
 GROUP BY 1 HAVING COUNT(DISTINCT f.user_id) >= 20 LIMIT 10"""
     assert check_query_static(build(sql), catalog).physical_dim_joins == 0
-    report = gate_l3.check_query_runtime(build(sql), catalog, db)
+    report = gate_l3.check_query_runtime(build(sql), catalog, session)
     assert report.passed, report.rejection
 
 

@@ -7,7 +7,7 @@ from typing import Literal
 
 from pydantic import Field
 
-from ..execution.boundary import ExecutionMode
+from ..execution.boundary import ExecutionLimits, ExecutionMode
 from ..sql.dialects import SqlDialect
 from ..sql.gate_models import GateRejection
 from .parameters import SqlParameter, StrictModel
@@ -180,6 +180,7 @@ class AnalysisArtifact(StrictModel):
     context_trace: PlannerContextTrace | None = None
     execution_mode: ExecutionMode = ExecutionMode.PLAN_ONLY
     boundary_unverified_reasons: list[str] = Field(default_factory=list)
+    execution_limits: ExecutionLimits | None = None
     request: AnalysisRequest
     plan: AnalysisPlan | None = None
     query: CompiledQuery | None = None

@@ -126,6 +126,25 @@ def sections(a: AnalysisArtifact, catalog: SemanticCatalog) -> list[Section]:
                 q.sql_template,
             )
         )
+    if a.query and not a.result:
+        bounds = a.execution_limits
+        limits = (
+            [
+                f"Maximum scanned bytes: {bounds.max_scan_bytes}",
+                f"Maximum result rows: {bounds.max_result_rows}",
+                f"Maximum result bytes: {bounds.max_result_bytes}",
+                f"Query timeout (seconds): {bounds.query_timeout_seconds}",
+            ]
+            if bounds
+            else ["Limits: not recorded"]  # A run saved by an earlier version.
+        )
+        unmet = ", ".join(a.boundary_unverified_reasons) or "none"
+        blocks.append(
+            Section(
+                "Execution boundary",
+                [f"Mode: {a.execution_mode}", *limits, f"Unproven: {unmet}"],
+            )
+        )
     if a.result:
         r = a.result
         blocks.append(

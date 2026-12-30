@@ -261,6 +261,17 @@ class FixtureWarehouseExecutor:
         self._executed = False
         self._guard_report: RuntimeGuardReport | None = None
 
+    @classmethod
+    def load(cls, path: Path, catalog: SemanticCatalog) -> "FixtureWarehouseExecutor":
+        """Replay the recordings in ``path`` behind a boundary signed in memory."""
+        verifier = FixtureAttestationVerifier()
+        return cls(
+            catalog,
+            load_recordings(path),
+            boundary=verifier.attest(catalog),
+            attestation_verifier=verifier,
+        )
+
     def _require_boundary(self, query: CompiledQuery) -> None:
         reasons = self.boundary.verify_or_reasons(
             catalog_dialect=self.catalog.dialect,

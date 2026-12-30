@@ -1,0 +1,33 @@
+{
+ "describe": {
+  "182f821f8521812f": [["merchant_category", "VARCHAR"], ["sessions", "BIGINT"], ["conversion_rate", "DOUBLE"], ["proof_transactions", "BIGINT"]],
+  "1924b7cd0beee961": [["merchant_category", "VARCHAR"], ["sessions", "BIGINT"], ["conversion_rate", "DOUBLE"], ["proof_transactions", "BIGINT"]],
+  "2494552ea92fcc24": [["period_label", "VARCHAR"], ["merchant_category", "VARCHAR"], ["transactions", "BIGINT"]],
+  "3dc73fdce6dc452a": [["merchant_id", "INTEGER"]],
+  "6cce7c7af8548727": [["period_label", "VARCHAR"], ["merchant_category", "VARCHAR"], ["sessions", "BIGINT"]],
+  "87792b2ba02554f2": [["period_label", "VARCHAR"], ["merchant_category", "VARCHAR"], ["transactions", "BIGINT"], ["sessions", "BIGINT"]],
+  "b202cf4b665013a3": [["merchant_id", "INTEGER"]],
+  "e29e72388654a09f": [["merchant_id", "INTEGER"]]
+ },
+ "explain": {
+  "182f821f8521812f": {"estimated_scan_bytes": null, "estimated_scan_rows": 30000, "has_cross_join": false, "has_implicit_join_cast": false, "has_nested_loop_join": false, "unfiltered_fact_tables": []}
+ },
+ "probes": {
+  "0a4a43d2983fc1b0": [[120, 120]],
+  "4c1a54b6b8e1b76c": [[1362]],
+  "7d9defc6a424039e": [[1362]],
+  "97d95a9b19819e03": [[1]],
+  "a2ea5fb8319e2ada": [[5001]],
+  "e617cf85003c7490": [[1, 1]],
+  "e7c56743bafcdb46": [[2, 2]],
+  "f975b3a5a93797ad": [[5001]]
+ },
+ "results": {
+  "182f821f8521812f": {"column_types": ["VARCHAR", "BIGINT", "DOUBLE", "BIGINT"], "columns": ["merchant_category", "sessions", "conversion_rate", "proof_transactions"], "row_count": 1, "rows": [{"conversion_rate": 0.2853717026378897, "merchant_category": "grocery", "proof_transactions": 119, "sessions": 417}]},
+  "282159e4782d3ef9": {"column_types": ["BIGINT"], "columns": ["population"], "row_count": 1, "rows": [{"population": 2}]},
+  "44623be4f4fde9f4": {"column_types": ["BIGINT"], "columns": ["distinct_keys"], "row_count": 1, "rows": [{"distinct_keys": 1}]},
+  "5c6444572f14949e": {"column_types": ["BIGINT", "DOUBLE", "BIGINT"], "columns": ["sessions", "conversion_rate", "proof_transactions"], "row_count": 1, "rows": [{"conversion_rate": 0.15803452855245684, "proof_transactions": 119, "sessions": 753}]},
+  "730e76e159b9fd87": {"column_types": ["BIGINT"], "columns": ["population"], "row_count": 1, "rows": [{"population": 1}]},
+  "935088c0a166c5af": {"column_types": ["BIGINT"], "columns": ["distinct_keys"], "row_count": 1, "rows": [{"distinct_keys": 2}]}
+ }
+}

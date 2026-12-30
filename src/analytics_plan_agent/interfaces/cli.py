@@ -1,4 +1,4 @@
-"""Local command-line entry points for synthetic descriptive analytics."""
+"""Command-line entry points for verified descriptive analytics."""
 
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -6,17 +6,15 @@ from datetime import date
 from pathlib import Path
 from typing import Annotated, Literal
 
-import duckdb
 import typer
 
 from ..config import Settings, resource
 from ..domain.errors import AnalysisError
 from ..domain.models import AnalysisArtifact
-from ..execution.duckdb_executor import DuckDBExecutor
+from ..execution.executor import PlanOnlyExecutor, unmet_boundary
 from ..orchestration.workflow import Workflow
 from ..semantic.catalog import SemanticCatalog
 from ..sql.exemplars import ExemplarStore
-from ..synthetic import generate_database
 from .evaluation import evaluate
 from .reports import terminal, write_report
 
@@ -25,14 +23,13 @@ type Planner = Literal["offline", "recorded", "rule"]
 type Locale = Literal["en", "ja"]
 Question = Annotated[str, typer.Option("--question")]
 RunID = Annotated[str, typer.Option("--run-id")]
-DB = Annotated[Path | None, typer.Option("--db")]
 
 
 @contextmanager
 def errors() -> Iterator[None]:
     try:
         yield
-    except (ValueError, KeyError, OSError, duckdb.Error) as err:
+    except (ValueError, KeyError, OSError) as err:
         message = (
             err.code
             if isinstance(err, AnalysisError)
@@ -54,21 +51,10 @@ def finish(
         terminal(a, flow.catalog)
         if report:
             typer.echo(f"Report saved to {report}")
-    if a.status in {"failed", "rejected", "unsupported"}:
+    # A plan-only answer is complete, unless the run was approved to execute.
+    withheld = a.status == "plan_only" and a.error_code
+    if withheld or a.status in {"failed", "rejected", "unsupported"}:
         raise typer.Exit(1)
-
-
-@app.command("init-db")
-def init_db(
-    scale: Literal["small", "full"] = "small",
-    seed: int = 20260802,
-    out: Path | None = None,
-) -> None:
-    """Build a fixed-seed local database."""
-    with errors():
-        path = out or Settings().db
-        generate_database(path, scale, seed)
-        typer.echo(f"Built {scale} dataset at {path}")
 
 
 @app.command()
@@ -94,11 +80,10 @@ def ask(
     auto_approve: bool = False,
     as_json: Annotated[bool, typer.Option("--json")] = False,
     report: Path | None = None,
-    db: DB = None,
 ) -> None:
-    """Interpret a question and request approval before querying."""
+    """Interpret a question; query only with approval and a proven boundary."""
     with errors():
-        flow = Workflow(db=db, planner=planner)
+        flow = Workflow(planner=planner)
         a = flow.plan(question, date.fromisoformat(as_of), locale)
         while a.status == "clarification" and not as_json:
             terminal(a, flow.catalog)
@@ -165,12 +150,11 @@ def approve(run_id: RunID) -> None:
 @app.command()
 def execute(
     run_id: RunID,
-    db: DB = None,
     as_json: Annotated[bool, typer.Option("--json")] = False,
 ) -> None:
-    """Run an approved query read-only and verify the result."""
+    """Run an approved query read-only, if the boundary is proven."""
     with errors():
-        flow = Workflow(db=db)
+        flow = Workflow()
         finish(flow.execute(run_id), flow, as_json)
 
 
@@ -190,14 +174,21 @@ def report(
 @app.command("eval")
 def eval_cases(
     cases: Path | None = None,
-    db: DB = None,
+    fixtures: Path | None = None,
     planner: Planner = "offline",
     out: Path | None = None,
 ) -> None:
-    """Run the offline golden evaluation and enforce its gates."""
+    """Replay recorded executions over the golden cases and enforce the gates."""
+    # Imported here, so that ask and execute never load recorded answers.
+    from ..execution.fixtures import FixtureWarehouseExecutor
+
     with errors():
+        executor = FixtureWarehouseExecutor.load(
+            fixtures or resource("data/evals/recorded_executions.json"),
+            SemanticCatalog.load(resource("configs/semantic.yaml")),
+        )
         scores = evaluate(
-            Workflow(db=db, planner=planner),
+            Workflow(planner=planner, executor=executor),
             cases or resource("data/evals/cases.jsonl"),
             out,
         )
@@ -218,28 +209,20 @@ def eval_cases(
 
 
 @app.command()
-def doctor(db: DB = None, config: Path | None = None) -> None:
-    """Check local schema and configuration identity."""
+def doctor(config: Path | None = None, schema_fixture: Path | None = None) -> None:
+    """Check the catalog, recorded schema, SQL exemplars and execution boundary."""
+    from ..execution.fixtures import FixtureMetadataProvider
+
     with errors():
         catalog = SemanticCatalog.load(config or resource("configs/semantic.yaml"))
-        executor = DuckDBExecutor(db or Settings().db, catalog)
-        with executor.snapshot():
-            assert executor.connection is not None
-            columns = executor.connection.execute(
-                "SELECT table_name, column_name, data_type FROM information_schema.columns "
-                "WHERE table_schema='main'"
-            ).fetchall()
-            for table, rule in catalog.raw["tables"].items():
-                expected = {
-                    name: catalog.column_type(table, name).raw
-                    for name in rule["allowed_columns"]
-                }
-                if {c: typ for t, c, typ in columns if t == table} != expected:
-                    raise AnalysisError("SCHEMA_MISMATCH")
-            examples = ExemplarStore.load(
-                resource("configs/exemplars"), catalog, executor
-            )
+        FixtureMetadataProvider.load(
+            schema_fixture or resource("data/evals/schema_snapshot.json")
+        ).verify_catalog_schema(catalog)
+        examples = ExemplarStore.load(resource("configs/exemplars"), catalog)
         typer.echo(
             f"Schema OK. Catalog {catalog.version} SHA-256 {catalog.fingerprint}. "
             f"Validated {len(examples.exemplars)} SQL exemplars."
         )
+        executor = PlanOnlyExecutor(catalog, dialect=Settings().dialect)
+        unmet = ", ".join(unmet_boundary(executor, catalog))
+        typer.echo(f"Boundary {executor.boundary.mode} for {catalog.dialect}: {unmet}.")

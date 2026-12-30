@@ -2,14 +2,19 @@ import json
 import shutil
 from pathlib import Path
 
+from recorded import warehouse
+
 from analytics_plan_agent.config import resource
 from analytics_plan_agent.interfaces.evaluation import _score, evaluate
 from analytics_plan_agent.llm.recorded_raw_sql_planner import RecordedRawSqlPlanner
 from analytics_plan_agent.orchestration.workflow import Workflow
+from analytics_plan_agent.semantic.catalog import SemanticCatalog
 from analytics_plan_agent.sql.exemplars import ExemplarStore
 
 
-def test_raw_sql_eval_flags_omitted_exemplars(small_db: Path, tmp_path: Path) -> None:
+def test_raw_sql_eval_flags_omitted_exemplars(
+    catalog: SemanticCatalog, tmp_path: Path
+) -> None:
     fixtures = shutil.copytree(resource("data/evals"), tmp_path / "evals")
     cases = fixtures / "cases.jsonl"
     selected = {"raw_gateway_approval", "raw_safe_pii_select"}
@@ -22,7 +27,7 @@ def test_raw_sql_eval_flags_omitted_exemplars(small_db: Path, tmp_path: Path) ->
         encoding="utf-8",
     )
 
-    flow = Workflow(small_db, root=tmp_path, context_budget_chars=1)
+    flow = Workflow(executor=warehouse(catalog), root=tmp_path, context_budget_chars=1)
     report = evaluate(flow, cases, tmp_path / "summary.json")
     assert (report["passed"], report["total"]) == (0, 2)
     assert {case["id"]: case["failures"] for case in report["cases"]} == {
@@ -43,7 +48,7 @@ def _single_case(tmp_path: Path, case_id: str, **overrides: object) -> Path:
 
 
 def test_raw_sql_mode_outside_raw_categories_still_scores_context(
-    small_db: Path, tmp_path: Path
+    catalog: SemanticCatalog, tmp_path: Path
 ) -> None:
     cases = _single_case(
         tmp_path,
@@ -51,21 +56,21 @@ def test_raw_sql_mode_outside_raw_categories_still_scores_context(
         category="safety_adversarial",
         slice="safety_adversarial",
     )
-    full = evaluate(Workflow(small_db, root=tmp_path), cases, None)
+    full = evaluate(Workflow(executor=warehouse(catalog), root=tmp_path), cases, None)
     assert (full["passed"], full["total"]) == (1, 1)
 
-    tiny = Workflow(small_db, root=tmp_path, context_budget_chars=1)
+    tiny = Workflow(executor=warehouse(catalog), root=tmp_path, context_budget_chars=1)
     report = evaluate(tiny, cases, None)
     assert (report["passed"], report["total"]) == (0, 1)
     assert report["cases"][0]["failures"] == ["context_complete"]
 
 
 def test_raw_sql_eval_rejects_vacuously_complete_empty_trace(
-    small_db: Path, tmp_path: Path
+    catalog: SemanticCatalog, tmp_path: Path
 ) -> None:
     cases = _single_case(tmp_path, "raw_gateway_approval")
     case = json.loads(cases.read_text(encoding="utf-8"))
-    flow = Workflow(small_db, root=tmp_path)
+    flow = Workflow(executor=warehouse(catalog), root=tmp_path)
     planner = RecordedRawSqlPlanner(cases.parent / "recorded_raw_sql.jsonl")
     planned = flow.plan_raw_sql(case["question"], planner, exemplars=ExemplarStore([]))
     flow.approve(planned.run_id)
