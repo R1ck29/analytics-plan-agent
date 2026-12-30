@@ -1,4 +1,4 @@
-"""The hygiene gate flags any home-directory path without naming a real host."""
+"""The hygiene gate rejects private paths, local engines and internal endpoints."""
 
 import shutil
 import subprocess
@@ -54,7 +54,166 @@ def test_clean_index_and_the_script_itself_pass(tmp_path: Path) -> None:
     source = SCRIPT.read_text(encoding="utf-8")
     result = hygiene(
         tmp_path,
-        {"check_repo_hygiene.py": source, "readme.md": "Run from ./data/home/.\n"},
+        {
+            "check_repo_hygiene.py": source,
+            "test_repo_hygiene.py": Path(__file__).read_text(encoding="utf-8"),
+            "readme.md": "Run from ./data/home/.\n",
+        },
+    )
+    assert (result.returncode, result.stdout.strip()) == (
+        0,
+        "Repository hygiene passed.",
+    )
+
+
+def assert_rejected(tmp_path: Path, name: str, text: str) -> None:
+    result = hygiene(tmp_path, {"clean.md": "Synthetic.\n", name: text})
+    assert (result.returncode, result.stdout.strip()) == (
+        1,
+        f"Repository hygiene failed for {name}",
+    )
+
+
+DUCK = "duck" + "db"
+SQLITE = "sqlite" + "3"
+PYSQ = "pysq" + "lite"
+WRAPPER = "ap" + "sw"
+FRAMES = "pol" + "ars"
+FUSION = "data" + "fusion"
+EMBEDDED = "ch" + "db"
+EXECUTOR = "sqlglot" + ".executor"
+WORDS = [DUCK, EXECUTOR, SQLITE, PYSQ, WRAPPER, FRAMES, FUSION, EMBEDDED]
+
+
+@needs_git
+@pytest.mark.parametrize("word", WORDS + [word.upper() for word in WORDS])
+def test_forbidden_engine_text_is_flagged(tmp_path: Path, word: str) -> None:
+    assert_rejected(tmp_path, "leak.toml", f'dependency = "{word}>=1"\n')
+
+
+@needs_git
+@pytest.mark.parametrize(
+    "suffix",
+    [
+        f".{DUCK}",
+        ".db",
+        ".sqlite",
+        f".{SQLITE}",
+        ".parquet",
+        ".csv",
+        ".pyc",
+        ".log",
+        ".CSV",
+        ".csv.gz",
+    ],
+)
+def test_forbidden_extension_is_flagged(tmp_path: Path, suffix: str) -> None:
+    assert_rejected(tmp_path, f"sample{suffix}", "Synthetic.\n")
+
+
+@needs_git
+@pytest.mark.parametrize(
+    "name",
+    [
+        "sample.sqlite-wal",
+        "sample.sqlite-shm",
+        f"sample.{SQLITE}-journal",
+        "sample.SQLite-WAL",
+        "sample.sqlite.bak",
+        ".sqlite-wal",
+    ],
+)
+def test_any_sqlite_extension_is_flagged(tmp_path: Path, name: str) -> None:
+    assert_rejected(tmp_path, name, "")
+
+
+def wide(name: str) -> str:
+    """Full-width spelling: Python reads it as `name`, a byte scan does not."""
+    return "".join(chr(ord(char) + 0xFEE0) for char in name)
+
+
+@needs_git
+@pytest.mark.parametrize(
+    "source",
+    [
+        *(
+            f"import {wide(name)}\n"
+            for name in (DUCK, WRAPPER, FRAMES, FUSION, EMBEDDED)
+        ),
+        *(f"import {wide(PYSQ)}{tail}\n" for tail in ("", "3")),
+        f"import {wide('sqlite')}3 as engine\n",
+        f"import {wide(FRAMES)}.io\n",
+        f"from {wide(FUSION)}.common import Table\n",
+        f"from . import {wide(DUCK)}\n",
+        f"from .{wide(EMBEDDED)} import session\n",
+        f"def load():\n    from ..vendor.{wide(FRAMES)} import frame\n",
+        "from sqlglot import executor\n",
+        "from sqlglot import (\n    executor as runner,\n)\n",
+        "from .vendor.sqlglot import executor\n",
+        f"import sqlglot.{wide('executor')}\n",
+    ],
+)
+def test_forbidden_import_is_flagged(tmp_path: Path, source: str) -> None:
+    assert_rejected(tmp_path, "module.py", source)
+
+
+@needs_git
+@pytest.mark.parametrize(
+    "source",
+    [
+        'import sqlglot\nsqlglot.transpile("select 1")\n',
+        'import sqlglot as sg\nsg.transpile("select 1")\n',
+        'import sqlglot.expressions\nsqlglot.transpile("select 1")\n',
+        'from sqlglot import transpile\ntranspile("select 1")\n',
+        'from sqlglot import transpile as convert\nconvert("select 1")\n',
+        'from sqlglot import *\ntranspile("select 1")\n',
+        'import sqlglot\nconvert = sqlglot.transpile\nconvert("select 1")\n',
+        'import sqlglot as sg\nrun(sg.transpile, "select 1")\n',
+    ],
+)
+def test_sqlglot_transpile_is_flagged(tmp_path: Path, source: str) -> None:
+    assert_rejected(tmp_path, "module.py", source)
+
+
+@needs_git
+def test_unparsable_python_fails_closed(tmp_path: Path) -> None:
+    assert_rejected(tmp_path, "module.py", "def broken(:\n")
+
+
+JDBC, BRICKS = "jd" + "bc:", "data" + "bricks"
+
+
+@needs_git
+@pytest.mark.parametrize(
+    "url",
+    [
+        f"{JDBC}hive2://warehouse.example:10000/default",
+        f"{JDBC}trino://warehouse.example:443/hive",
+        f"{JDBC.upper()}TRINO://warehouse.example",
+        f"{JDBC}{BRICKS}://warehouse.example",
+        f"{JDBC}spark://warehouse.example",
+        f"https://dbc-a1b2.cloud.{BRICKS}.com/sql/1.0",
+        f"host: team.gcp.{BRICKS}.com",
+        f"host: adb-123.4.azure{BRICKS}.net",
+    ],
+)
+def test_warehouse_endpoint_url_is_flagged(tmp_path: Path, url: str) -> None:
+    assert_rejected(tmp_path, "leak.yaml", url + "\n")
+
+
+@needs_git
+def test_permitted_lookalikes_pass(tmp_path: Path) -> None:
+    result = hygiene(
+        tmp_path,
+        {
+            "ignore.txt": "*.sqlite*\n",
+            "module.py": (
+                "import sqlglot\n"
+                "from .executor import run\n"
+                "from package.execution.executor import Executor\n"
+                'sqlglot.parse_one("select 1")\n'
+            ),
+        },
     )
     assert (result.returncode, result.stdout.strip()) == (
         0,
