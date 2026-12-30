@@ -1,5 +1,6 @@
 """Check the git index, including staged file content."""
 
+import ast
 import os
 import re
 import subprocess
@@ -21,6 +22,78 @@ PRIVATE_HOST = re.compile(
     rb"https?://(?:[^/\s]+\.(?:internal|corp|local)(?=[:/\s])|localhost|127\.0\.0\.1|10\.\d+\.\d+\.\d+)"
 )
 
+# Banned names are assembled at runtime so this file passes its own scan.
+_DUCK, _SQLITE, _BRICKS = "duck" + "db", "sqlite" + "3", "data" + "bricks"
+FORBIDDEN_ENGINE_TEXT = re.compile(
+    "|".join(
+        map(
+            re.escape,
+            (
+                _DUCK,
+                "sqlglot" + ".executor",
+                _SQLITE,
+                "pysq" + "lite",
+                "ap" + "sw",
+                "pol" + "ars",
+                "data" + "fusion",
+                "ch" + "db",
+            ),
+        )
+    ).encode(),
+    re.IGNORECASE,
+)
+WAREHOUSE_ENDPOINT = re.compile(
+    (
+        "jd" + rf"bc:(?:hive2|trino|spark|{_BRICKS})://"
+        rf"|[\w-]\.(?:(?:cloud|gcp)\.{_BRICKS}\.com|azure{_BRICKS}\.net)"
+    ).encode(),
+    re.IGNORECASE,
+)
+FORBIDDEN_SUFFIXES = {
+    f".{_DUCK}",
+    ".db",
+    ".sqlite",
+    f".{_SQLITE}",
+    ".parquet",
+    ".csv",
+    ".pyc",
+    ".log",
+}
+
+
+def forbidden_python(source: bytes) -> bool:
+    """Find banned imports and transpile calls that a text scan can miss."""
+    try:
+        nodes = list(ast.walk(ast.parse(source)))
+    except (SyntaxError, ValueError):
+        return True  # What cannot be parsed cannot be cleared.
+    imported: list[str] = []
+    sqlglot_names = {"sqlglot"}
+    for node in nodes:
+        if isinstance(node, ast.Import):
+            imported += [alias.name for alias in node.names]
+            sqlglot_names |= {
+                alias.asname
+                for alias in node.names
+                if alias.name == "sqlglot" and alias.asname
+            }
+        elif isinstance(node, ast.ImportFrom):
+            imported += [f"{node.module or ''}.{alias.name}" for alias in node.names]
+    if any(
+        FORBIDDEN_ENGINE_TEXT.search(name.encode())
+        or name in {"sqlglot.transpile", "sqlglot.*"}
+        for name in imported
+    ):
+        return True
+    return any(
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "transpile"
+        and isinstance(node.func.value, ast.Name)
+        and node.func.value.id in sqlglot_names
+        for node in nodes
+    )
+
 
 def main() -> int:
     failures = []
@@ -40,16 +113,24 @@ def main() -> int:
                 for part in path.parts
             )
             or path.name in {"task-graph.json"}
-            or any(
-                ext in path.suffixes
-                for ext in (f".{'duck' + 'db'}", ".db", ".parquet", ".pyc", ".log")
-            )
+            or any(suffix.lower() in FORBIDDEN_SUFFIXES for suffix in path.suffixes)
         ):
             failures.append(str(path))
             continue
         blob = git("cat-file", "blob", oid)
-        if b"\0" in blob or any(
-            pattern.search(blob) for pattern in (SECRET, PRIVATE_PATH, PRIVATE_HOST)
+        if (
+            b"\0" in blob
+            or any(
+                pattern.search(blob)
+                for pattern in (
+                    SECRET,
+                    PRIVATE_PATH,
+                    PRIVATE_HOST,
+                    FORBIDDEN_ENGINE_TEXT,
+                    WAREHOUSE_ENDPOINT,
+                )
+            )
+            or (path.suffix.lower() == ".py" and forbidden_python(blob))
         ):
             failures.append(str(path))
     if failures:
