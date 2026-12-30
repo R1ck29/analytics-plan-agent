@@ -779,6 +779,17 @@ def check_integer_division(
                     if _FRACTIONAL.isdisjoint(_evaluate(o, columns) for o in operands):
                         _reject_integer_division(scope)
             outputs.append([_evaluate(p.unalias(), columns) for p in branch.selects])
-        names = [p.alias_or_name.casefold() for p in branches[0].selects]
+        # Only an alias or a column names an output; sqlglot would call
+        # CAST(n AS DOUBLE) "n" too and overwrite the real column.
+        names = [
+            p.alias_or_name.casefold()
+            if isinstance(p, (exp.Alias, exp.Column))
+            else None
+            for p in branches[0].selects
+        ]
         merged = [_common(list(numbers)) for numbers in zip(*outputs, strict=False)]
-        schemas[scope] = dict(zip(names, merged, strict=False))
+        schemas[scope] = {
+            name: number
+            for name, number in zip(names, merged, strict=False)
+            if name is not None
+        }

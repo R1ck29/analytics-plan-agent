@@ -678,6 +678,18 @@ def test_trino_division_follows_cte_columns(numerator: str, accepted: bool) -> N
     assert verdict == (None if accepted else ("IMPLICIT_INTEGER_DIVISION", "L2"))
 
 
+@pytest.mark.parametrize(
+    "unnamed",
+    ["CAST(n AS DOUBLE)", "TRY_CAST(n AS DOUBLE)"],
+)
+def test_trino_unaliased_cast_does_not_retype_a_cte_column(unnamed: str) -> None:
+    sql = (
+        f"WITH a AS (SELECT 1 AS n), b AS (SELECT n, {unnamed} FROM a) "
+        "SELECT n / 2 FROM b LIMIT 1"
+    )
+    assert raw_verdict(sql, SqlDialect.TRINO) == ("IMPLICIT_INTEGER_DIVISION", "L2")
+
+
 @pytest.mark.parametrize("dialect", list(SqlDialect))
 @pytest.mark.parametrize(
     "call",
