@@ -1,0 +1,2857 @@
+{
+ "1e5688dfa65cc059": {
+  "controls": {},
+  "describe": [
+   [
+    "transactions",
+    "BIGINT"
+   ]
+  ],
+  "dialect": "trino",
+  "explain": {
+   "estimated_scan_bytes": null,
+   "estimated_scan_rows": 16667,
+   "has_cross_join": false,
+   "has_implicit_join_cast": false,
+   "has_nested_loop_join": false,
+   "unfiltered_fact_tables": []
+  },
+  "probes": {},
+  "result": {
+   "column_types": [
+    "BIGINT"
+   ],
+   "columns": [
+    "transactions"
+   ],
+   "row_count": 1,
+   "rows": [
+    {
+     "transactions": 1541
+    }
+   ]
+  },
+  "scopes": {
+   "1197b4ebbe85cfda": [
+    [
+     "transactions",
+     "BIGINT"
+    ]
+   ],
+   "43ac8bb6fdcbf990": [
+    [
+     "period_label",
+     "VARCHAR"
+    ],
+    [
+     "transactions",
+     "BIGINT"
+    ]
+   ]
+  }
+ },
+ "207720e0fbd965dd": {
+  "controls": {},
+  "describe": [
+   [
+    "sessions",
+    "BIGINT"
+   ],
+   [
+    "conversion_rate",
+    "DOUBLE"
+   ],
+   [
+    "proof_transactions",
+    "BIGINT"
+   ]
+  ],
+  "dialect": "trino",
+  "explain": {
+   "estimated_scan_bytes": null,
+   "estimated_scan_rows": 30000,
+   "has_cross_join": false,
+   "has_implicit_join_cast": false,
+   "has_nested_loop_join": false,
+   "unfiltered_fact_tables": []
+  },
+  "probes": {
+   "0ce55df2ad7927ce": [
+    [
+     1,
+     1
+    ]
+   ],
+   "ab506b192f83c451": [
+    [
+     1,
+     1
+    ]
+   ],
+   "ddb58df56abd1d73": [
+    [
+     1
+    ]
+   ]
+  },
+  "result": {
+   "column_types": [
+    "BIGINT",
+    "DOUBLE",
+    "BIGINT"
+   ],
+   "columns": [
+    "sessions",
+    "conversion_rate",
+    "proof_transactions"
+   ],
+   "row_count": 1,
+   "rows": [
+    {
+     "conversion_rate": 0.3051220488195278,
+     "proof_transactions": 1525,
+     "sessions": 4998
+    }
+   ]
+  },
+  "scopes": {
+   "2ae5bbbbfb5f40d8": [
+    [
+     "period_label",
+     "VARCHAR"
+    ],
+    [
+     "sessions",
+     "BIGINT"
+    ]
+   ],
+   "9028a0d7a94a2b2d": [
+    [
+     "period_label",
+     "VARCHAR"
+    ],
+    [
+     "transactions",
+     "BIGINT"
+    ]
+   ],
+   "92cc1899ae44cdf9": [
+    [
+     "period_label",
+     "VARCHAR"
+    ],
+    [
+     "transactions",
+     "BIGINT"
+    ],
+    [
+     "sessions",
+     "BIGINT"
+    ]
+   ],
+   "bea6f3104f223a8d": [
+    [
+     "sessions",
+     "BIGINT"
+    ],
+    [
+     "conversion_rate",
+     "DOUBLE"
+    ],
+    [
+     "proof_transactions",
+     "BIGINT"
+    ]
+   ]
+  }
+ },
+ "259b65a1f933cc79": {
+  "controls": {
+   "66958592ffc3f6b8": {
+    "column_types": [
+     "DECIMAL(38,2)"
+    ],
+    "columns": [
+     "gross_volume"
+    ],
+    "row_count": 1,
+    "rows": [
+     {
+      "gross_volume": "289792.12"
+     }
+    ]
+   },
+   "c021d59526d73e89": {
+    "column_types": [
+     "BIGINT"
+    ],
+    "columns": [
+     "population"
+    ],
+    "row_count": 1,
+    "rows": [
+     {
+      "population": 3
+     }
+    ]
+   },
+   "f07b2139a76be9b7": {
+    "column_types": [
+     "BIGINT"
+    ],
+    "columns": [
+     "distinct_keys"
+    ],
+    "row_count": 1,
+    "rows": [
+     {
+      "distinct_keys": 3
+     }
+    ]
+   }
+  },
+  "describe": [
+   [
+    "channel",
+    "VARCHAR"
+   ],
+   [
+    "gross_volume",
+    "DECIMAL(38,2)"
+   ]
+  ],
+  "dialect": "trino",
+  "explain": {
+   "estimated_scan_bytes": null,
+   "estimated_scan_rows": 16667,
+   "has_cross_join": false,
+   "has_implicit_join_cast": false,
+   "has_nested_loop_join": false,
+   "unfiltered_fact_tables": []
+  },
+  "probes": {},
+  "result": {
+   "column_types": [
+    "VARCHAR",
+    "DECIMAL(38,2)"
+   ],
+   "columns": [
+    "channel",
+    "gross_volume"
+   ],
+   "row_count": 3,
+   "rows": [
+    {
+     "channel": "in_app",
+     "gross_volume": "97919.46"
+    },
+    {
+     "channel": "in_store",
+     "gross_volume": "92019.08"
+    },
+    {
+     "channel": "online",
+     "gross_volume": "99853.58"
+    }
+   ]
+  },
+  "scopes": {
+   "3374d6be07b4392c": [
+    [
+     "channel",
+     "VARCHAR"
+    ],
+    [
+     "gross_volume",
+     "DECIMAL(38,2)"
+    ]
+   ],
+   "91a5bf343a38b543": [
+    [
+     "period_label",
+     "VARCHAR"
+    ],
+    [
+     "channel",
+     "VARCHAR"
+    ],
+    [
+     "gross_volume",
+     "DECIMAL(38,2)"
+    ]
+   ]
+  }
+ },
+ "4b201c000fcefba2": {
+  "controls": {
+   "20b69826b45f981c": {
+    "column_types": [
+     "DOUBLE",
+     "DOUBLE",
+     "DECIMAL(38,2)",
+     "BIGINT",
+     "BIGINT"
+    ],
+    "columns": [
+     "avg_order_value",
+     "spend_per_user",
+     "proof_gross_volume",
+     "proof_transactions",
+     "proof_unique_users"
+    ],
+    "row_count": 1,
+    "rows": [
+     {
+      "avg_order_value": 63.10804006968641,
+      "proof_gross_volume": "289792.12",
+      "proof_transactions": 4592,
+      "proof_unique_users": 2829,
+      "spend_per_user": 102.43623895369389
+     }
+    ]
+   },
+   "c9552fe53fc74ac7": {
+    "column_types": [
+     "BIGINT"
+    ],
+    "columns": [
+     "population"
+    ],
+    "row_count": 1,
+    "rows": [
+     {
+      "population": 3
+     }
+    ]
+   },
+   "d36ce731af67bdf6": {
+    "column_types": [
+     "BIGINT"
+    ],
+    "columns": [
+     "distinct_keys"
+    ],
+    "row_count": 1,
+    "rows": [
+     {
+      "distinct_keys": 3
+     }
+    ]
+   }
+  },
+  "describe": [
+   [
+    "month",
+    "DATE"
+   ],
+   [
+    "avg_order_value",
+    "DOUBLE"
+   ],
+   [
+    "spend_per_user",
+    "DOUBLE"
+   ],
+   [
+    "proof_gross_volume",
+    "DECIMAL(38,2)"
+   ],
+   [
+    "proof_transactions",
+    "BIGINT"
+   ],
+   [
+    "proof_unique_users",
+    "BIGINT"
+   ]
+  ],
+  "dialect": "trino",
+  "explain": {
+   "estimated_scan_bytes": null,
+   "estimated_scan_rows": 16667,
+   "has_cross_join": false,
+   "has_implicit_join_cast": false,
+   "has_nested_loop_join": false,
+   "unfiltered_fact_tables": []
+  },
+  "probes": {},
+  "result": {
+   "column_types": [
+    "DATE",
+    "DOUBLE",
+    "DOUBLE",
+    "DECIMAL(38,2)",
+    "BIGINT",
+    "BIGINT"
+   ],
+   "columns": [
+    "month",
+    "avg_order_value",
+    "spend_per_user",
+    "proof_gross_volume",
+    "proof_transactions",
+    "proof_unique_users"
+   ],
+   "row_count": 3,
+   "rows": [
+    {
+     "avg_order_value": 61.59430163934426,
+     "month": "2026-04-01",
+     "proof_gross_volume": "93931.31",
+     "proof_transactions": 1525,
+     "proof_unique_users": 1226,
+     "spend_per_user": 76.6160766721044
+    },
+    {
+     "avg_order_value": 61.241155094094744,
+     "month": "2026-05-01",
+     "proof_gross_volume": "94372.62",
+     "proof_transactions": 1541,
+     "proof_unique_users": 1242,
+     "spend_per_user": 75.9843961352657
+    },
+    {
+     "avg_order_value": 66.50602228047183,
+     "month": "2026-06-01",
+     "proof_gross_volume": "101488.19",
+     "proof_transactions": 1526,
+     "proof_unique_users": 1240,
+     "spend_per_user": 81.84531451612904
+    }
+   ]
+  },
+  "scopes": {
+   "c95ff276cead7018": [
+    [
+     "period_label",
+     "VARCHAR"
+    ],
+    [
+     "month",
+     "DATE"
+    ],
+    [
+     "gross_volume",
+     "DECIMAL(38,2)"
+    ],
+    [
+     "transactions",
+     "BIGINT"
+    ],
+    [
+     "unique_users",
+     "BIGINT"
+    ]
+   ],
+   "f63a0058a5d6b2d1": [
+    [
+     "month",
+     "DATE"
+    ],
+    [
+     "avg_order_value",
+     "DOUBLE"
+    ],
+    [
+     "spend_per_user",
+     "DOUBLE"
+    ],
+    [
+     "proof_gross_volume",
+     "DECIMAL(38,2)"
+    ],
+    [
+     "proof_transactions",
+     "BIGINT"
+    ],
+    [
+     "proof_unique_users",
+     "BIGINT"
+    ]
+   ]
+  }
+ },
+ "4eb627e7244b152b": {
+  "controls": {},
+  "describe": [
+   [
+    "month",
+    "DATE"
+   ],
+   [
+    "channel",
+    "VARCHAR"
+   ],
+   [
+    "transactions",
+    "BIGINT"
+   ],
+   [
+    "sessions",
+    "BIGINT"
+   ],
+   [
+    "conversion_rate",
+    "DOUBLE"
+   ]
+  ],
+  "dialect": "trino",
+  "explain": {
+   "estimated_scan_bytes": null,
+   "estimated_scan_rows": 30000,
+   "has_cross_join": false,
+   "has_implicit_join_cast": false,
+   "has_nested_loop_join": false,
+   "unfiltered_fact_tables": []
+  },
+  "probes": {
+   "38a5819d3604a975": [
+    [
+     9,
+     9
+    ]
+   ],
+   "4ab15b9401b649a4": [
+    [
+     9
+    ]
+   ],
+   "95f31a7c9a16dc6c": [
+    [
+     9,
+     9
+    ]
+   ]
+  },
+  "result": {
+   "column_types": [
+    "DATE",
+    "VARCHAR",
+    "BIGINT",
+    "BIGINT",
+    "DOUBLE"
+   ],
+   "columns": [
+    "month",
+    "channel",
+    "transactions",
+    "sessions",
+    "conversion_rate"
+   ],
+   "row_count": 9,
+   "rows": [
+    {
+     "channel": "in_app",
+     "conversion_rate": 0.30094228504122494,
+     "month": "2026-04-01",
+     "sessions": 1698,
+     "transactions": 511
+    },
+    {
+     "channel": "in_store",
+     "conversion_rate": 0.31081926203877425,
+     "month": "2026-04-01",
+     "sessions": 1599,
+     "transactions": 497
+    },
+    {
+     "channel": "online",
+     "conversion_rate": 0.30393885949441507,
+     "month": "2026-04-01",
+     "sessions": 1701,
+     "transactions": 517
+    },
+    {
+     "channel": "in_app",
+     "conversion_rate": 0.30624263839811544,
+     "month": "2026-05-01",
+     "sessions": 1698,
+     "transactions": 520
+    },
+    {
+     "channel": "in_store",
+     "conversion_rate": 0.31144465290806755,
+     "month": "2026-05-01",
+     "sessions": 1599,
+     "transactions": 498
+    },
+    {
+     "channel": "online",
+     "conversion_rate": 0.306924882629108,
+     "month": "2026-05-01",
+     "sessions": 1704,
+     "transactions": 523
+    },
+    {
+     "channel": "in_app",
+     "conversion_rate": 0.30560369728480646,
+     "month": "2026-06-01",
+     "sessions": 1731,
+     "transactions": 529
+    },
+    {
+     "channel": "in_store",
+     "conversion_rate": 0.30268918073796125,
+     "month": "2026-06-01",
+     "sessions": 1599,
+     "transactions": 484
+    },
+    {
+     "channel": "online",
+     "conversion_rate": 0.30700179533213645,
+     "month": "2026-06-01",
+     "sessions": 1671,
+     "transactions": 513
+    }
+   ]
+  },
+  "scopes": {
+   "2366f87a86862a0a": [
+    [
+     "month",
+     "DATE"
+    ],
+    [
+     "channel",
+     "VARCHAR"
+    ],
+    [
+     "sessions",
+     "BIGINT"
+    ]
+   ],
+   "707969c14014a075": [
+    [
+     "month",
+     "DATE"
+    ],
+    [
+     "channel",
+     "VARCHAR"
+    ],
+    [
+     "transactions",
+     "BIGINT"
+    ]
+   ]
+  }
+ },
+ "58e6fb720d7e285e": {
+  "controls": {},
+  "describe": [
+   [
+    "transactions",
+    "BIGINT"
+   ],
+   [
+    "conversion_rate",
+    "DOUBLE"
+   ],
+   [
+    "proof_sessions",
+    "BIGINT"
+   ]
+  ],
+  "dialect": "trino",
+  "explain": {
+   "estimated_scan_bytes": null,
+   "estimated_scan_rows": 30000,
+   "has_cross_join": false,
+   "has_implicit_join_cast": false,
+   "has_nested_loop_join": false,
+   "unfiltered_fact_tables": []
+  },
+  "probes": {
+   "6448a2626e1fe528": [
+    [
+     1
+    ]
+   ],
+   "80e3dc51cea10b4e": [
+    [
+     1,
+     1
+    ]
+   ],
+   "bc65ef938ddfcd85": [
+    [
+     1,
+     1
+    ]
+   ]
+  },
+  "result": {
+   "column_types": [
+    "BIGINT",
+    "DOUBLE",
+    "BIGINT"
+   ],
+   "columns": [
+    "transactions",
+    "conversion_rate",
+    "proof_sessions"
+   ],
+   "row_count": 1,
+   "rows": [
+    {
+     "conversion_rate": 0.2982456140350877,
+     "proof_sessions": 171,
+     "transactions": 51
+    }
+   ]
+  },
+  "scopes": {
+   "7c4e5514488cdb51": [
+    [
+     "transactions",
+     "BIGINT"
+    ],
+    [
+     "conversion_rate",
+     "DOUBLE"
+    ],
+    [
+     "proof_sessions",
+     "BIGINT"
+    ]
+   ],
+   "8bea941912bb3e54": [
+    [
+     "period_label",
+     "VARCHAR"
+    ],
+    [
+     "transactions",
+     "BIGINT"
+    ]
+   ],
+   "a8dc28cb2ea172f1": [
+    [
+     "period_label",
+     "VARCHAR"
+    ],
+    [
+     "transactions",
+     "BIGINT"
+    ],
+    [
+     "sessions",
+     "BIGINT"
+    ]
+   ],
+   "cdd8fd7baffb2550": [
+    [
+     "period_label",
+     "VARCHAR"
+    ],
+    [
+     "sessions",
+     "BIGINT"
+    ]
+   ]
+  }
+ },
+ "5ea101ca64d31388": {
+  "controls": {
+   "3494033d095aa82d": {
+    "column_types": [
+     "BIGINT",
+     "BIGINT"
+    ],
+    "columns": [
+     "unique_users",
+     "proof_transactions"
+    ],
+    "row_count": 1,
+    "rows": [
+     {
+      "proof_transactions": 4592,
+      "unique_users": 2829
+     }
+    ]
+   },
+   "41ffcb7968d0f617": {
+    "column_types": [
+     "BIGINT"
+    ],
+    "columns": [
+     "distinct_keys"
+    ],
+    "row_count": 1,
+    "rows": [
+     {
+      "distinct_keys": 3
+     }
+    ]
+   },
+   "47738107b10de3dc": {
+    "column_types": [
+     "BIGINT"
+    ],
+    "columns": [
+     "population"
+    ],
+    "row_count": 1,
+    "rows": [
+     {
+      "population": 3
+     }
+    ]
+   }
+  },
+  "describe": [
+   [
+    "merchant_tier",
+    "VARCHAR"
+   ],
+   [
+    "unique_users",
+    "BIGINT"
+   ],
+   [
+    "proof_transactions",
+    "BIGINT"
+   ]
+  ],
+  "dialect": "trino",
+  "explain": {
+   "estimated_scan_bytes": null,
+   "estimated_scan_rows": 16667,
+   "has_cross_join": false,
+   "has_implicit_join_cast": false,
+   "has_nested_loop_join": false,
+   "unfiltered_fact_tables": []
+  },
+  "probes": {
+   "0a4a43d2983fc1b0": [
+    [
+     120,
+     120
+    ]
+   ],
+   "28fc0481dade61fb": [
+    [
+     4592
+    ]
+   ],
+   "8d8f6e4fb1fe6976": [
+    [
+     4592
+    ]
+   ]
+  },
+  "result": {
+   "column_types": [
+    "VARCHAR",
+    "BIGINT",
+    "BIGINT"
+   ],
+   "columns": [
+    "merchant_tier",
+    "unique_users",
+    "proof_transactions"
+   ],
+   "row_count": 3,
+   "rows": [
+    {
+     "merchant_tier": "enterprise",
+     "proof_transactions": 375,
+     "unique_users": 331
+    },
+    {
+     "merchant_tier": "mid_market",
+     "proof_transactions": 969,
+     "unique_users": 833
+    },
+    {
+     "merchant_tier": "smb",
+     "proof_transactions": 3248,
+     "unique_users": 2234
+    }
+   ]
+  },
+  "scopes": {
+   "00bf9fd64b21106f": [
+    [
+     "merchant_tier",
+     "VARCHAR"
+    ],
+    [
+     "unique_users",
+     "BIGINT"
+    ],
+    [
+     "proof_transactions",
+     "BIGINT"
+    ]
+   ],
+   "33d14a405118d1da": [
+    [
+     "period_label",
+     "VARCHAR"
+    ],
+    [
+     "merchant_tier",
+     "VARCHAR"
+    ],
+    [
+     "unique_users",
+     "BIGINT"
+    ],
+    [
+     "transactions",
+     "BIGINT"
+    ]
+   ],
+   "3dc73fdce6dc452a": [
+    [
+     "merchant_id",
+     "INTEGER"
+    ]
+   ],
+   "e29e72388654a09f": [
+    [
+     "merchant_id",
+     "INTEGER"
+    ]
+   ]
+  }
+ },
+ "679772e868609551": {
+  "controls": {
+   "186dcdc83d56eb54": {
+    "column_types": [
+     "BIGINT"
+    ],
+    "columns": [
+     "distinct_keys"
+    ],
+    "row_count": 1,
+    "rows": [
+     {
+      "distinct_keys": 6
+     }
+    ]
+   },
+   "247981b3abac964a": {
+    "column_types": [
+     "BIGINT",
+     "DOUBLE",
+     "BIGINT"
+    ],
+    "columns": [
+     "sessions",
+     "conversion_rate",
+     "proof_transactions"
+    ],
+    "row_count": 1,
+    "rows": [
+     {
+      "conversion_rate": 0.29154169166166766,
+      "proof_transactions": 1458,
+      "sessions": 5001
+     }
+    ]
+   },
+   "33d7d81de93f10b6": {
+    "column_types": [
+     "BIGINT"
+    ],
+    "columns": [
+     "distinct_keys"
+    ],
+    "row_count": 1,
+    "rows": [
+     {
+      "distinct_keys": 6
+     }
+    ]
+   },
+   "b86b8ee895a123e8": {
+    "column_types": [
+     "BIGINT"
+    ],
+    "columns": [
+     "population"
+    ],
+    "row_count": 1,
+    "rows": [
+     {
+      "population": 6
+     }
+    ]
+   },
+   "e78d9bab9d41add7": {
+    "column_types": [
+     "BIGINT"
+    ],
+    "columns": [
+     "population"
+    ],
+    "row_count": 1,
+    "rows": [
+     {
+      "population": 6
+     }
+    ]
+   }
+  },
+  "describe": [
+   [
+    "channel",
+    "VARCHAR"
+   ],
+   [
+    "region",
+    "VARCHAR"
+   ],
+   [
+    "sessions",
+    "BIGINT"
+   ],
+   [
+    "conversion_rate",
+    "DOUBLE"
+   ],
+   [
+    "proof_transactions",
+    "BIGINT"
+   ]
+  ],
+  "dialect": "trino",
+  "explain": {
+   "estimated_scan_bytes": null,
+   "estimated_scan_rows": 30000,
+   "has_cross_join": false,
+   "has_implicit_join_cast": false,
+   "has_nested_loop_join": false,
+   "unfiltered_fact_tables": []
+  },
+  "probes": {
+   "32513da7c99ce0d1": [
+    [
+     6,
+     6
+    ]
+   ],
+   "398b2969fca8ee4a": [
+    [
+     6
+    ]
+   ],
+   "612b18ed275c5337": [
+    [
+     6,
+     6
+    ]
+   ]
+  },
+  "result": {
+   "column_types": [
+    "VARCHAR",
+    "VARCHAR",
+    "BIGINT",
+    "DOUBLE",
+    "BIGINT"
+   ],
+   "columns": [
+    "channel",
+    "region",
+    "sessions",
+    "conversion_rate",
+    "proof_transactions"
+   ],
+   "row_count": 6,
+   "rows": [
+    {
+     "channel": "in_app",
+     "conversion_rate": 0.22442244224422442,
+     "proof_transactions": 68,
+     "region": "cross_border",
+     "sessions": 303
+    },
+    {
+     "channel": "in_app",
+     "conversion_rate": 0.30238095238095236,
+     "proof_transactions": 381,
+     "region": "domestic",
+     "sessions": 1260
+    },
+    {
+     "channel": "in_store",
+     "conversion_rate": 0.22456140350877193,
+     "proof_transactions": 64,
+     "region": "cross_border",
+     "sessions": 285
+    },
+    {
+     "channel": "in_store",
+     "conversion_rate": 0.30856760374832665,
+     "proof_transactions": 461,
+     "region": "domestic",
+     "sessions": 1494
+    },
+    {
+     "channel": "online",
+     "conversion_rate": 0.24242424242424243,
+     "proof_transactions": 80,
+     "region": "cross_border",
+     "sessions": 330
+    },
+    {
+     "channel": "online",
+     "conversion_rate": 0.3039879608728367,
+     "proof_transactions": 404,
+     "region": "domestic",
+     "sessions": 1329
+    }
+   ]
+  },
+  "scopes": {
+   "3cbcccfd38b5ad30": [
+    [
+     "period_label",
+     "VARCHAR"
+    ],
+    [
+     "channel",
+     "VARCHAR"
+    ],
+    [
+     "region",
+     "VARCHAR"
+    ],
+    [
+     "sessions",
+     "BIGINT"
+    ]
+   ],
+   "4f9431cba8dff4f6": [
+    [
+     "period_label",
+     "VARCHAR"
+    ],
+    [
+     "channel",
+     "VARCHAR"
+    ],
+    [
+     "region",
+     "VARCHAR"
+    ],
+    [
+     "transactions",
+     "BIGINT"
+    ],
+    [
+     "sessions",
+     "BIGINT"
+    ]
+   ],
+   "6c6e4a49c90e6a81": [
+    [
+     "channel",
+     "VARCHAR"
+    ],
+    [
+     "region",
+     "VARCHAR"
+    ],
+    [
+     "sessions",
+     "BIGINT"
+    ],
+    [
+     "conversion_rate",
+     "DOUBLE"
+    ],
+    [
+     "proof_transactions",
+     "BIGINT"
+    ]
+   ],
+   "e79a0665cbd80f37": [
+    [
+     "period_label",
+     "VARCHAR"
+    ],
+    [
+     "channel",
+     "VARCHAR"
+    ],
+    [
+     "region",
+     "VARCHAR"
+    ],
+    [
+     "transactions",
+     "BIGINT"
+    ]
+   ]
+  }
+ },
+ "78a689d42cc18dce": {
+  "controls": {
+   "1c8cbfa24c2c338a": {
+    "column_types": [
+     "BIGINT"
+    ],
+    "columns": [
+     "distinct_keys"
+    ],
+    "row_count": 1,
+    "rows": [
+     {
+      "distinct_keys": 13
+     }
+    ]
+   },
+   "48f9c2561f859be8": {
+    "column_types": [
+     "BIGINT"
+    ],
+    "columns": [
+     "population"
+    ],
+    "row_count": 1,
+    "rows": [
+     {
+      "population": 12
+     }
+    ]
+   },
+   "a9d3d6ad5991aa8f": {
+    "column_types": [
+     "BIGINT"
+    ],
+    "columns": [
+     "population"
+    ],
+    "row_count": 1,
+    "rows": [
+     {
+      "population": 11
+     }
+    ]
+   },
+   "b19334cb22866023": {
+    "column_types": [
+     "BIGINT"
+    ],
+    "columns": [
+     "distinct_keys"
+    ],
+    "row_count": 1,
+    "rows": [
+     {
+      "distinct_keys": 12
+     }
+    ]
+   }
+  },
+  "describe": [
+   [
+    "period_label",
+    "VARCHAR"
+   ],
+   [
+    "merchant_category",
+    "VARCHAR"
+   ],
+   [
+    "gross_volume",
+    "DECIMAL(38,2)"
+   ]
+  ],
+  "dialect": "trino",
+  "explain": {
+   "estimated_scan_bytes": null,
+   "estimated_scan_rows": 16667,
+   "has_cross_join": false,
+   "has_implicit_join_cast": false,
+   "has_nested_loop_join": false,
+   "unfiltered_fact_tables": []
+  },
+  "probes": {
+   "0a4a43d2983fc1b0": [
+    [
+     120,
+     120
+    ]
+   ],
+   "516addeffcf585c8": [
+    [
+     1354
+    ]
+   ],
+   "5718063cbd33b742": [
+    [
+     1354
+    ]
+   ],
+   "71fc3eb2bcc9c48a": [
+    [
+     23,
+     12
+    ]
+   ],
+   "771f63ae471afd8b": [
+    [
+     1553
+    ]
+   ],
+   "7c224030702f217f": [
+    [
+     1553
+    ]
+   ],
+   "9c26ddf6b005a951": [
+    [
+     5,
+     5
+    ]
+   ],
+   "f5410693771ed7dc": [
+    [
+     10
+    ]
+   ]
+  },
+  "result": {
+   "column_types": [
+    "VARCHAR",
+    "VARCHAR",
+    "DECIMAL(38,2)"
+   ],
+   "columns": [
+    "period_label",
+    "merchant_category",
+    "gross_volume"
+   ],
+   "row_count": 10,
+   "rows": [
+    {
+     "gross_volume": "9120.22",
+     "merchant_category": "dining",
+     "period_label": "current"
+    },
+    {
+     "gross_volume": "6462.46",
+     "merchant_category": "dining",
+     "period_label": "reference"
+    },
+    {
+     "gross_volume": "9538.64",
+     "merchant_category": "electronics",
+     "period_label": "current"
+    },
+    {
+     "gross_volume": "6781.95",
+     "merchant_category": "electronics",
+     "period_label": "reference"
+    },
+    {
+     "gross_volume": "9015.55",
+     "merchant_category": "transport",
+     "period_label": "current"
+    },
+    {
+     "gross_volume": "8990.62",
+     "merchant_category": "transport",
+     "period_label": "reference"
+    },
+    {
+     "gross_volume": "10378.61",
+     "merchant_category": "travel",
+     "period_label": "current"
+    },
+    {
+     "gross_volume": "9716.14",
+     "merchant_category": "travel",
+     "period_label": "reference"
+    },
+    {
+     "gross_volume": "9165.69",
+     "merchant_category": "utilities",
+     "period_label": "current"
+    },
+    {
+     "gross_volume": "7001.32",
+     "merchant_category": "utilities",
+     "period_label": "reference"
+    }
+   ]
+  },
+  "scopes": {
+   "1b0243fb884a0b12": [
+    [
+     "merchant_category",
+     "VARCHAR"
+    ]
+   ],
+   "3dc73fdce6dc452a": [
+    [
+     "merchant_id",
+     "INTEGER"
+    ]
+   ],
+   "5913924588949cdc": [
+    [
+     "period_label",
+     "VARCHAR"
+    ],
+    [
+     "merchant_category",
+     "VARCHAR"
+    ],
+    [
+     "gross_volume",
+     "DECIMAL(38,2)"
+    ]
+   ],
+   "6a637fda7220cd77": [
+    [
+     "period_label",
+     "VARCHAR"
+    ],
+    [
+     "merchant_category",
+     "VARCHAR"
+    ],
+    [
+     "gross_volume",
+     "DECIMAL(38,2)"
+    ]
+   ],
+   "b1befb51da5933b3": [
+    [
+     "period_label",
+     "VARCHAR"
+    ],
+    [
+     "merchant_category",
+     "VARCHAR"
+    ],
+    [
+     "gross_volume",
+     "DECIMAL(38,2)"
+    ]
+   ],
+   "e29e72388654a09f": [
+    [
+     "merchant_id",
+     "INTEGER"
+    ]
+   ],
+   "faac6ddbae33f589": [
+    [
+     "period_label",
+     "VARCHAR"
+    ],
+    [
+     "merchant_category",
+     "VARCHAR"
+    ],
+    [
+     "gross_volume",
+     "DECIMAL(38,2)"
+    ]
+   ]
+  }
+ },
+ "8cd1c6e3585d1d2b": {
+  "controls": {},
+  "describe": [
+   [
+    "merchant_category",
+    "VARCHAR"
+   ],
+   [
+    "gross_volume",
+    "DECIMAL(38,2)"
+   ],
+   [
+    "avg_order_value",
+    "DOUBLE"
+   ]
+  ],
+  "dialect": "trino",
+  "explain": {
+   "estimated_scan_bytes": null,
+   "estimated_scan_rows": 16667,
+   "has_cross_join": false,
+   "has_implicit_join_cast": false,
+   "has_nested_loop_join": false,
+   "unfiltered_fact_tables": []
+  },
+  "probes": {
+   "0a4a43d2983fc1b0": [
+    [
+     120,
+     120
+    ]
+   ],
+   "32a28f671b60955d": [
+    [
+     4592
+    ]
+   ],
+   "8a868a8e9c5dd77b": [
+    [
+     4592
+    ]
+   ]
+  },
+  "result": {
+   "column_types": [
+    "VARCHAR",
+    "DECIMAL(38,2)",
+    "DOUBLE"
+   ],
+   "columns": [
+    "merchant_category",
+    "gross_volume",
+    "avg_order_value"
+   ],
+   "row_count": 12,
+   "rows": [
+    {
+     "avg_order_value": 62.09554054054054,
+     "gross_volume": "4595.07",
+     "merchant_category": "UNKNOWN"
+    },
+    {
+     "avg_order_value": 63.25299734748011,
+     "gross_volume": "23846.38",
+     "merchant_category": "digital_goods"
+    },
+    {
+     "avg_order_value": 63.848866855524086,
+     "gross_volume": "22538.65",
+     "merchant_category": "dining"
+    },
+    {
+     "avg_order_value": 73.17109042553192,
+     "gross_volume": "27512.33",
+     "merchant_category": "electronics"
+    },
+    {
+     "avg_order_value": 61.48676691729324,
+     "gross_volume": "24533.22",
+     "merchant_category": "entertainment"
+    },
+    {
+     "avg_order_value": 62.24689750692521,
+     "gross_volume": "22471.13",
+     "merchant_category": "grocery"
+    },
+    {
+     "avg_order_value": 65.69092307692307,
+     "gross_volume": "25619.46",
+     "merchant_category": "healthcare"
+    },
+    {
+     "avg_order_value": 70.73691394658753,
+     "gross_volume": "23838.34",
+     "merchant_category": "retail"
+    },
+    {
+     "avg_order_value": 62.484910941475825,
+     "gross_volume": "24556.57",
+     "merchant_category": "subscriptions"
+    },
+    {
+     "avg_order_value": 61.49723237597911,
+     "gross_volume": "23553.44",
+     "merchant_category": "transport"
+    },
+    {
+     "avg_order_value": 74.0486600496278,
+     "gross_volume": "29841.61",
+     "merchant_category": "travel"
+    },
+    {
+     "avg_order_value": 61.32580901856765,
+     "gross_volume": "23119.83",
+     "merchant_category": "utilities"
+    }
+   ]
+  },
+  "scopes": {
+   "3dc73fdce6dc452a": [
+    [
+     "merchant_id",
+     "INTEGER"
+    ]
+   ],
+   "e29e72388654a09f": [
+    [
+     "merchant_id",
+     "INTEGER"
+    ]
+   ]
+  }
+ },
+ "943f5e780e94f05b": {
+  "controls": {
+   "50fbe18cb4d956d8": {
+    "column_types": [
+     "BIGINT"
+    ],
+    "columns": [
+     "sessions"
+    ],
+    "row_count": 1,
+    "rows": [
+     {
+      "sessions": 249
+     }
+    ]
+   },
+   "903a33a24c4d363c": {
+    "column_types": [
+     "BIGINT"
+    ],
+    "columns": [
+     "distinct_keys"
+    ],
+    "row_count": 1,
+    "rows": [
+     {
+      "distinct_keys": 1
+     }
+    ]
+   },
+   "e8b9f323c2709ac6": {
+    "column_types": [
+     "BIGINT"
+    ],
+    "columns": [
+     "population"
+    ],
+    "row_count": 1,
+    "rows": [
+     {
+      "population": 1
+     }
+    ]
+   }
+  },
+  "describe": [
+   [
+    "merchant_category",
+    "VARCHAR"
+   ],
+   [
+    "sessions",
+    "BIGINT"
+   ]
+  ],
+  "dialect": "trino",
+  "explain": {
+   "estimated_scan_bytes": null,
+   "estimated_scan_rows": 30000,
+   "has_cross_join": false,
+   "has_implicit_join_cast": false,
+   "has_nested_loop_join": false,
+   "unfiltered_fact_tables": []
+  },
+  "probes": {
+   "0a4a43d2983fc1b0": [
+    [
+     120,
+     120
+    ]
+   ],
+   "86e493f9bec16676": [
+    [
+     15000
+    ]
+   ],
+   "d4ff5301d693a214": [
+    [
+     15000
+    ]
+   ]
+  },
+  "result": {
+   "column_types": [
+    "VARCHAR",
+    "BIGINT"
+   ],
+   "columns": [
+    "merchant_category",
+    "sessions"
+   ],
+   "row_count": 1,
+   "rows": [
+    {
+     "merchant_category": "UNKNOWN",
+     "sessions": 249
+    }
+   ]
+  },
+  "scopes": {
+   "a635feca0b33d717": [
+    [
+     "merchant_category",
+     "VARCHAR"
+    ],
+    [
+     "sessions",
+     "BIGINT"
+    ]
+   ],
+   "b202cf4b665013a3": [
+    [
+     "merchant_id",
+     "INTEGER"
+    ]
+   ],
+   "b22d6cb3e8cc713d": [
+    [
+     "period_label",
+     "VARCHAR"
+    ],
+    [
+     "merchant_category",
+     "VARCHAR"
+    ],
+    [
+     "sessions",
+     "BIGINT"
+    ]
+   ],
+   "e29e72388654a09f": [
+    [
+     "merchant_id",
+     "INTEGER"
+    ]
+   ]
+  }
+ },
+ "9d3abb680d1825dc": {
+  "controls": {
+   "1c945bbea42fe831": {
+    "column_types": [
+     "BIGINT"
+    ],
+    "columns": [
+     "distinct_keys"
+    ],
+    "row_count": 1,
+    "rows": [
+     {
+      "distinct_keys": 1
+     }
+    ]
+   },
+   "71ee59d79a0bdaf8": {
+    "column_types": [
+     "DECIMAL(38,2)"
+    ],
+    "columns": [
+     "gross_volume"
+    ],
+    "row_count": 1,
+    "rows": [
+     {
+      "gross_volume": "13766.09"
+     }
+    ]
+   },
+   "d18b60450de50999": {
+    "column_types": [
+     "BIGINT"
+    ],
+    "columns": [
+     "population"
+    ],
+    "row_count": 1,
+    "rows": [
+     {
+      "population": 0
+     }
+    ]
+   }
+  },
+  "describe": [
+   [
+    "merchant_category",
+    "VARCHAR"
+   ],
+   [
+    "gross_volume",
+    "DECIMAL(38,2)"
+   ]
+  ],
+  "dialect": "trino",
+  "explain": {
+   "estimated_scan_bytes": null,
+   "estimated_scan_rows": 16667,
+   "has_cross_join": false,
+   "has_implicit_join_cast": false,
+   "has_nested_loop_join": false,
+   "unfiltered_fact_tables": []
+  },
+  "probes": {
+   "0a4a43d2983fc1b0": [
+    [
+     120,
+     120
+    ]
+   ],
+   "28fc0481dade61fb": [
+    [
+     4592
+    ]
+   ],
+   "8d8f6e4fb1fe6976": [
+    [
+     4592
+    ]
+   ]
+  },
+  "result": {
+   "column_types": [
+    "VARCHAR",
+    "DECIMAL(38,2)"
+   ],
+   "columns": [
+    "merchant_category",
+    "gross_volume"
+   ],
+   "row_count": 0,
+   "rows": []
+  },
+  "scopes": {
+   "3dc73fdce6dc452a": [
+    [
+     "merchant_id",
+     "INTEGER"
+    ]
+   ],
+   "3ddf0e2edd72e092": [
+    [
+     "period_label",
+     "VARCHAR"
+    ],
+    [
+     "merchant_category",
+     "VARCHAR"
+    ],
+    [
+     "gross_volume",
+     "DECIMAL(38,2)"
+    ]
+   ],
+   "7d2bddb388011b8c": [
+    [
+     "merchant_category",
+     "VARCHAR"
+    ],
+    [
+     "gross_volume",
+     "DECIMAL(38,2)"
+    ]
+   ],
+   "e29e72388654a09f": [
+    [
+     "merchant_id",
+     "INTEGER"
+    ]
+   ]
+  }
+ },
+ "a057708e8cd7306c": {
+  "controls": {
+   "2db988986797e71b": {
+    "column_types": [
+     "BIGINT"
+    ],
+    "columns": [
+     "transactions"
+    ],
+    "row_count": 1,
+    "rows": [
+     {
+      "transactions": 3113
+     }
+    ]
+   },
+   "5b01c8cfee55e11b": {
+    "column_types": [
+     "BIGINT"
+    ],
+    "columns": [
+     "distinct_keys"
+    ],
+    "row_count": 1,
+    "rows": [
+     {
+      "distinct_keys": 3
+     }
+    ]
+   },
+   "788f598b3a7d04d6": {
+    "column_types": [
+     "BIGINT"
+    ],
+    "columns": [
+     "population"
+    ],
+    "row_count": 1,
+    "rows": [
+     {
+      "population": 3
+     }
+    ]
+   }
+  },
+  "describe": [
+   [
+    "payment_method",
+    "VARCHAR"
+   ],
+   [
+    "transactions",
+    "BIGINT"
+   ]
+  ],
+  "dialect": "trino",
+  "explain": {
+   "estimated_scan_bytes": null,
+   "estimated_scan_rows": 16667,
+   "has_cross_join": false,
+   "has_implicit_join_cast": false,
+   "has_nested_loop_join": false,
+   "unfiltered_fact_tables": []
+  },
+  "probes": {},
+  "result": {
+   "column_types": [
+    "VARCHAR",
+    "BIGINT"
+   ],
+   "columns": [
+    "payment_method",
+    "transactions"
+   ],
+   "row_count": 3,
+   "rows": [
+    {
+     "payment_method": "bank_transfer",
+     "transactions": 379
+    },
+    {
+     "payment_method": "card",
+     "transactions": 1884
+    },
+    {
+     "payment_method": "wallet",
+     "transactions": 850
+    }
+   ]
+  },
+  "scopes": {
+   "0a187630ff9ec880": [
+    [
+     "period_label",
+     "VARCHAR"
+    ],
+    [
+     "payment_method",
+     "VARCHAR"
+    ],
+    [
+     "transactions",
+     "BIGINT"
+    ]
+   ],
+   "7f1b938bb0c4c366": [
+    [
+     "payment_method",
+     "VARCHAR"
+    ],
+    [
+     "transactions",
+     "BIGINT"
+    ]
+   ]
+  }
+ },
+ "a20b2d1dd2b49cd6": {
+  "controls": {},
+  "describe": [
+   [
+    "period_label",
+    "VARCHAR"
+   ],
+   [
+    "transactions",
+    "BIGINT"
+   ]
+  ],
+  "dialect": "trino",
+  "explain": {
+   "estimated_scan_bytes": null,
+   "estimated_scan_rows": 16667,
+   "has_cross_join": false,
+   "has_implicit_join_cast": false,
+   "has_nested_loop_join": false,
+   "unfiltered_fact_tables": []
+  },
+  "probes": {
+   "0a4a43d2983fc1b0": [
+    [
+     120,
+     120
+    ]
+   ],
+   "3cae69b4041da0f0": [
+    [
+     9187
+    ]
+   ],
+   "c65d2fb3dd9f4945": [
+    [
+     9187
+    ]
+   ],
+   "d771c068e0247486": [
+    [
+     9188
+    ]
+   ],
+   "e65bd016a527d25f": [
+    [
+     9188
+    ]
+   ]
+  },
+  "result": {
+   "column_types": [
+    "VARCHAR",
+    "BIGINT"
+   ],
+   "columns": [
+    "period_label",
+    "transactions"
+   ],
+   "row_count": 2,
+   "rows": [
+    {
+     "period_label": "current",
+     "transactions": 790
+    },
+    {
+     "period_label": "reference",
+     "transactions": 0
+    }
+   ]
+  },
+  "scopes": {
+   "06f552c89a02112f": [
+    [
+     "period_label",
+     "VARCHAR"
+    ],
+    [
+     "transactions",
+     "BIGINT"
+    ]
+   ],
+   "0ca9b86f99c15aaf": [
+    [
+     "period_label",
+     "VARCHAR"
+    ],
+    [
+     "transactions",
+     "BIGINT"
+    ]
+   ],
+   "3dc73fdce6dc452a": [
+    [
+     "merchant_id",
+     "INTEGER"
+    ]
+   ],
+   "9dcaa3073bdf25da": [
+    [
+     "period_label",
+     "VARCHAR"
+    ],
+    [
+     "transactions",
+     "BIGINT"
+    ]
+   ],
+   "a6eff35c39f7bccb": [
+    [
+     "period_label",
+     "VARCHAR"
+    ],
+    [
+     "transactions",
+     "BIGINT"
+    ]
+   ],
+   "e29e72388654a09f": [
+    [
+     "merchant_id",
+     "INTEGER"
+    ]
+   ]
+  }
+ },
+ "b42e64f376fbcbde": {
+  "controls": {},
+  "describe": [
+   [
+    "gross_volume",
+    "DECIMAL(38,2)"
+   ],
+   [
+    "transactions",
+    "BIGINT"
+   ],
+   [
+    "unique_users",
+    "BIGINT"
+   ]
+  ],
+  "dialect": "trino",
+  "explain": {
+   "estimated_scan_bytes": null,
+   "estimated_scan_rows": 16667,
+   "has_cross_join": false,
+   "has_implicit_join_cast": false,
+   "has_nested_loop_join": false,
+   "unfiltered_fact_tables": []
+  },
+  "probes": {},
+  "result": {
+   "column_types": [
+    "DECIMAL(38,2)",
+    "BIGINT",
+    "BIGINT"
+   ],
+   "columns": [
+    "gross_volume",
+    "transactions",
+    "unique_users"
+   ],
+   "row_count": 1,
+   "rows": [
+    {
+     "gross_volume": "289792.12",
+     "transactions": 4592,
+     "unique_users": 2829
+    }
+   ]
+  },
+  "scopes": {
+   "05e007c71315382e": [
+    [
+     "period_label",
+     "VARCHAR"
+    ],
+    [
+     "gross_volume",
+     "DECIMAL(38,2)"
+    ],
+    [
+     "transactions",
+     "BIGINT"
+    ],
+    [
+     "unique_users",
+     "BIGINT"
+    ]
+   ],
+   "44e4b9119ec8ce25": [
+    [
+     "gross_volume",
+     "DECIMAL(38,2)"
+    ],
+    [
+     "transactions",
+     "BIGINT"
+    ],
+    [
+     "unique_users",
+     "BIGINT"
+    ]
+   ]
+  }
+ },
+ "c882be441b621140": {
+  "controls": {},
+  "describe": [
+   [
+    "region",
+    "VARCHAR"
+   ],
+   [
+    "payment_method",
+    "VARCHAR"
+   ],
+   [
+    "attempts",
+    "BIGINT"
+   ],
+   [
+    "approved",
+    "BIGINT"
+   ],
+   [
+    "approval_rate",
+    "DOUBLE"
+   ]
+  ],
+  "dialect": "trino",
+  "explain": {
+   "estimated_scan_bytes": null,
+   "estimated_scan_rows": 10000,
+   "has_cross_join": false,
+   "has_implicit_join_cast": false,
+   "has_nested_loop_join": false,
+   "unfiltered_fact_tables": []
+  },
+  "probes": {},
+  "result": {
+   "column_types": [
+    "VARCHAR",
+    "VARCHAR",
+    "BIGINT",
+    "BIGINT",
+    "DOUBLE"
+   ],
+   "columns": [
+    "region",
+    "payment_method",
+    "attempts",
+    "approved",
+    "approval_rate"
+   ],
+   "row_count": 4,
+   "rows": [
+    {
+     "approval_rate": 0.6769759450171822,
+     "approved": 197,
+     "attempts": 291,
+     "payment_method": "card",
+     "region": "cross_border"
+    },
+    {
+     "approval_rate": 0.9166666666666666,
+     "approved": 187,
+     "attempts": 204,
+     "payment_method": "bank_transfer",
+     "region": "domestic"
+    },
+    {
+     "approval_rate": 0.9144460028050491,
+     "approved": 652,
+     "attempts": 713,
+     "payment_method": "card",
+     "region": "domestic"
+    },
+    {
+     "approval_rate": 0.9166666666666666,
+     "approved": 407,
+     "attempts": 444,
+     "payment_method": "wallet",
+     "region": "domestic"
+    }
+   ]
+  },
+  "scopes": {}
+ },
+ "cb9607f7472280fd": {
+  "controls": {},
+  "describe": [
+   [
+    "period_label",
+    "VARCHAR"
+   ],
+   [
+    "merchant_category",
+    "VARCHAR"
+   ],
+   [
+    "gross_volume",
+    "DECIMAL(38,2)"
+   ]
+  ],
+  "dialect": "trino",
+  "explain": {
+   "estimated_scan_bytes": null,
+   "estimated_scan_rows": 16667,
+   "has_cross_join": false,
+   "has_implicit_join_cast": false,
+   "has_nested_loop_join": false,
+   "unfiltered_fact_tables": []
+  },
+  "probes": {
+   "0a4a43d2983fc1b0": [
+    [
+     120,
+     120
+    ]
+   ],
+   "32a28f671b60955d": [
+    [
+     4592
+    ]
+   ],
+   "8a868a8e9c5dd77b": [
+    [
+     4592
+    ]
+   ],
+   "927756a5424b6a12": [
+    [
+     9
+    ]
+   ],
+   "964ca0dad0a7a628": [
+    [
+     23,
+     12
+    ]
+   ],
+   "b225db2a522c11ad": [
+    [
+     4578
+    ]
+   ],
+   "b3a860337fa5fabd": [
+    [
+     5,
+     5
+    ]
+   ],
+   "bfa5efbc99ce8f33": [
+    [
+     4578
+    ]
+   ]
+  },
+  "result": {
+   "column_types": [
+    "VARCHAR",
+    "VARCHAR",
+    "DECIMAL(38,2)"
+   ],
+   "columns": [
+    "period_label",
+    "merchant_category",
+    "gross_volume"
+   ],
+   "row_count": 9,
+   "rows": [
+    {
+     "gross_volume": "27512.33",
+     "merchant_category": "electronics",
+     "period_label": "current"
+    },
+    {
+     "gross_volume": "27157.82",
+     "merchant_category": "electronics",
+     "period_label": "reference"
+    },
+    {
+     "gross_volume": "24533.22",
+     "merchant_category": "entertainment",
+     "period_label": "current"
+    },
+    {
+     "gross_volume": "27930.67",
+     "merchant_category": "entertainment",
+     "period_label": "reference"
+    },
+    {
+     "gross_volume": "25619.46",
+     "merchant_category": "healthcare",
+     "period_label": "current"
+    },
+    {
+     "gross_volume": "26024.20",
+     "merchant_category": "healthcare",
+     "period_label": "reference"
+    },
+    {
+     "gross_volume": "24556.57",
+     "merchant_category": "subscriptions",
+     "period_label": "current"
+    },
+    {
+     "gross_volume": "29841.61",
+     "merchant_category": "travel",
+     "period_label": "current"
+    },
+    {
+     "gross_volume": "31415.16",
+     "merchant_category": "travel",
+     "period_label": "reference"
+    }
+   ]
+  },
+  "scopes": {
+   "00bbe90af63de45d": [
+    [
+     "period_label",
+     "VARCHAR"
+    ],
+    [
+     "merchant_category",
+     "VARCHAR"
+    ],
+    [
+     "gross_volume",
+     "DECIMAL(38,2)"
+    ]
+   ],
+   "3dc73fdce6dc452a": [
+    [
+     "merchant_id",
+     "INTEGER"
+    ]
+   ],
+   "40d2365974ede30d": [
+    [
+     "period_label",
+     "VARCHAR"
+    ],
+    [
+     "merchant_category",
+     "VARCHAR"
+    ],
+    [
+     "gross_volume",
+     "DECIMAL(38,2)"
+    ]
+   ],
+   "7ec3a129c642f760": [
+    [
+     "merchant_category",
+     "VARCHAR"
+    ]
+   ],
+   "e29e72388654a09f": [
+    [
+     "merchant_id",
+     "INTEGER"
+    ]
+   ],
+   "ec9159580dba7d58": [
+    [
+     "period_label",
+     "VARCHAR"
+    ],
+    [
+     "merchant_category",
+     "VARCHAR"
+    ],
+    [
+     "gross_volume",
+     "DECIMAL(38,2)"
+    ]
+   ]
+  }
+ },
+ "cdd07ab156776d4d": {
+  "controls": {
+   "066ceeda893db01f": {
+    "column_types": [
+     "DECIMAL(38,2)"
+    ],
+    "columns": [
+     "gross_volume"
+    ],
+    "row_count": 1,
+    "rows": [
+     {
+      "gross_volume": "1189920.95"
+     }
+    ]
+   },
+   "62ffa927f94187de": {
+    "column_types": [
+     "BIGINT"
+    ],
+    "columns": [
+     "distinct_keys"
+    ],
+    "row_count": 1,
+    "rows": [
+     {
+      "distinct_keys": 12
+     }
+    ]
+   },
+   "dfd882dc3ad809d1": {
+    "column_types": [
+     "BIGINT"
+    ],
+    "columns": [
+     "population"
+    ],
+    "row_count": 1,
+    "rows": [
+     {
+      "population": 12
+     }
+    ]
+   }
+  },
+  "describe": [
+   [
+    "month",
+    "DATE"
+   ],
+   [
+    "gross_volume",
+    "DECIMAL(38,2)"
+   ]
+  ],
+  "dialect": "trino",
+  "explain": {
+   "estimated_scan_bytes": null,
+   "estimated_scan_rows": 16667,
+   "has_cross_join": false,
+   "has_implicit_join_cast": false,
+   "has_nested_loop_join": false,
+   "unfiltered_fact_tables": []
+  },
+  "probes": {},
+  "result": {
+   "column_types": [
+    "DATE",
+    "DECIMAL(38,2)"
+   ],
+   "columns": [
+    "month",
+    "gross_volume"
+   ],
+   "row_count": 12,
+   "rows": [
+    {
+     "gross_volume": "99708.53",
+     "month": "2025-06-01"
+    },
+    {
+     "gross_volume": "105495.16",
+     "month": "2025-07-01"
+    },
+    {
+     "gross_volume": "99370.99",
+     "month": "2025-08-01"
+    },
+    {
+     "gross_volume": "94776.54",
+     "month": "2025-09-01"
+    },
+    {
+     "gross_volume": "96810.33",
+     "month": "2025-10-01"
+    },
+    {
+     "gross_volume": "90364.96",
+     "month": "2025-11-01"
+    },
+    {
+     "gross_volume": "126546.18",
+     "month": "2025-12-01"
+    },
+    {
+     "gross_volume": "93861.35",
+     "month": "2026-01-01"
+    },
+    {
+     "gross_volume": "97169.87",
+     "month": "2026-02-01"
+    },
+    {
+     "gross_volume": "97513.11",
+     "month": "2026-03-01"
+    },
+    {
+     "gross_volume": "93931.31",
+     "month": "2026-04-01"
+    },
+    {
+     "gross_volume": "94372.62",
+     "month": "2026-05-01"
+    }
+   ]
+  },
+  "scopes": {
+   "32cba3997fa043fc": [
+    [
+     "month",
+     "DATE"
+    ],
+    [
+     "gross_volume",
+     "DECIMAL(38,2)"
+    ]
+   ],
+   "ed54c911319f2d12": [
+    [
+     "period_label",
+     "VARCHAR"
+    ],
+    [
+     "month",
+     "DATE"
+    ],
+    [
+     "gross_volume",
+     "DECIMAL(38,2)"
+    ]
+   ]
+  }
+ },
+ "d1369659d6e4a7b6": {
+  "controls": {},
+  "describe": [
+   [
+    "period_label",
+    "VARCHAR"
+   ],
+   [
+    "transactions",
+    "BIGINT"
+   ]
+  ],
+  "dialect": "trino",
+  "explain": {
+   "estimated_scan_bytes": null,
+   "estimated_scan_rows": 16667,
+   "has_cross_join": false,
+   "has_implicit_join_cast": false,
+   "has_nested_loop_join": false,
+   "unfiltered_fact_tables": []
+  },
+  "probes": {},
+  "result": {
+   "column_types": [
+    "VARCHAR",
+    "BIGINT"
+   ],
+   "columns": [
+    "period_label",
+    "transactions"
+   ],
+   "row_count": 2,
+   "rows": [
+    {
+     "period_label": "current",
+     "transactions": 1541
+    },
+    {
+     "period_label": "reference",
+     "transactions": 1520
+    }
+   ]
+  },
+  "scopes": {
+   "43ac8bb6fdcbf990": [
+    [
+     "period_label",
+     "VARCHAR"
+    ],
+    [
+     "transactions",
+     "BIGINT"
+    ]
+   ],
+   "54d3ed353145efb1": [
+    [
+     "period_label",
+     "VARCHAR"
+    ],
+    [
+     "transactions",
+     "BIGINT"
+    ]
+   ],
+   "6401240d1e59df87": [
+    [
+     "period_label",
+     "VARCHAR"
+    ],
+    [
+     "transactions",
+     "BIGINT"
+    ]
+   ],
+   "e8a06acc0c4ce9ff": [
+    [
+     "period_label",
+     "VARCHAR"
+    ],
+    [
+     "transactions",
+     "BIGINT"
+    ]
+   ]
+  }
+ },
+ "e609a93ddfe29e04": {
+  "controls": {
+   "11a7d6a52f4fa44b": {
+    "column_types": [
+     "DOUBLE",
+     "BIGINT",
+     "BIGINT"
+    ],
+    "columns": [
+     "txns_per_user",
+     "proof_transactions",
+     "proof_unique_users"
+    ],
+    "row_count": 1,
+    "rows": [
+     {
+      "proof_transactions": 3113,
+      "proof_unique_users": 2173,
+      "txns_per_user": 1.432581684307409
+     }
+    ]
+   },
+   "93110992ad1d5fc3": {
+    "column_types": [
+     "BIGINT"
+    ],
+    "columns": [
+     "distinct_keys"
+    ],
+    "row_count": 1,
+    "rows": [
+     {
+      "distinct_keys": 3
+     }
+    ]
+   },
+   "e78e5f95fc97c664": {
+    "column_types": [
+     "BIGINT"
+    ],
+    "columns": [
+     "population"
+    ],
+    "row_count": 1,
+    "rows": [
+     {
+      "population": 3
+     }
+    ]
+   }
+  },
+  "describe": [
+   [
+    "user_tier",
+    "VARCHAR"
+   ],
+   [
+    "txns_per_user",
+    "DOUBLE"
+   ],
+   [
+    "proof_transactions",
+    "BIGINT"
+   ],
+   [
+    "proof_unique_users",
+    "BIGINT"
+   ]
+  ],
+  "dialect": "trino",
+  "explain": {
+   "estimated_scan_bytes": null,
+   "estimated_scan_rows": 16667,
+   "has_cross_join": false,
+   "has_implicit_join_cast": false,
+   "has_nested_loop_join": false,
+   "unfiltered_fact_tables": []
+  },
+  "probes": {},
+  "result": {
+   "column_types": [
+    "VARCHAR",
+    "DOUBLE",
+    "BIGINT",
+    "BIGINT"
+   ],
+   "columns": [
+    "user_tier",
+    "txns_per_user",
+    "proof_transactions",
+    "proof_unique_users"
+   ],
+   "row_count": 3,
+   "rows": [
+    {
+     "proof_transactions": 711,
+     "proof_unique_users": 549,
+     "txns_per_user": 1.2950819672131149,
+     "user_tier": "plus"
+    },
+    {
+     "proof_transactions": 294,
+     "proof_unique_users": 211,
+     "txns_per_user": 1.3933649289099526,
+     "user_tier": "premium"
+    },
+    {
+     "proof_transactions": 2108,
+     "proof_unique_users": 1413,
+     "txns_per_user": 1.491861288039632,
+     "user_tier": "standard"
+    }
+   ]
+  },
+  "scopes": {
+   "41afcbb65dc6489a": [
+    [
+     "user_tier",
+     "VARCHAR"
+    ],
+    [
+     "txns_per_user",
+     "DOUBLE"
+    ],
+    [
+     "proof_transactions",
+     "BIGINT"
+    ],
+    [
+     "proof_unique_users",
+     "BIGINT"
+    ]
+   ],
+   "d60729dd96226d85": [
+    [
+     "period_label",
+     "VARCHAR"
+    ],
+    [
+     "user_tier",
+     "VARCHAR"
+    ],
+    [
+     "transactions",
+     "BIGINT"
+    ],
+    [
+     "unique_users",
+     "BIGINT"
+    ]
+   ]
+  }
+ }
+}

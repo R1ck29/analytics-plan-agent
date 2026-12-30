@@ -1,0 +1,126 @@
+{
+ "dialect": "trino",
+ "tables": {
+  "dim_merchants": [
+   {
+    "name": "merchant_id",
+    "nullable": false,
+    "sql_type": "INTEGER"
+   },
+   {
+    "name": "merchant_code",
+    "nullable": false,
+    "sql_type": "VARCHAR"
+   },
+   {
+    "name": "merchant_category",
+    "nullable": true,
+    "sql_type": "VARCHAR"
+   },
+   {
+    "name": "merchant_tier",
+    "nullable": false,
+    "sql_type": "VARCHAR"
+   },
+   {
+    "name": "onboarding_date",
+    "nullable": false,
+    "sql_type": "DATE"
+   }
+  ],
+  "fact_sessions": [
+   {
+    "name": "session_id",
+    "nullable": false,
+    "sql_type": "VARCHAR"
+   },
+   {
+    "name": "session_date",
+    "nullable": false,
+    "sql_type": "DATE"
+   },
+   {
+    "name": "user_id",
+    "nullable": false,
+    "sql_type": "VARCHAR"
+   },
+   {
+    "name": "merchant_id",
+    "nullable": false,
+    "sql_type": "INTEGER"
+   },
+   {
+    "name": "channel",
+    "nullable": false,
+    "sql_type": "VARCHAR"
+   },
+   {
+    "name": "user_tier",
+    "nullable": false,
+    "sql_type": "VARCHAR"
+   },
+   {
+    "name": "region",
+    "nullable": false,
+    "sql_type": "VARCHAR"
+   },
+   {
+    "name": "converted",
+    "nullable": false,
+    "sql_type": "BOOLEAN"
+   }
+  ],
+  "fact_transactions": [
+   {
+    "name": "txn_id",
+    "nullable": false,
+    "sql_type": "VARCHAR"
+   },
+   {
+    "name": "txn_date",
+    "nullable": false,
+    "sql_type": "DATE"
+   },
+   {
+    "name": "user_id",
+    "nullable": false,
+    "sql_type": "VARCHAR"
+   },
+   {
+    "name": "merchant_id",
+    "nullable": false,
+    "sql_type": "INTEGER"
+   },
+   {
+    "name": "amount_usd",
+    "nullable": false,
+    "sql_type": "DECIMAL(12,2)"
+   },
+   {
+    "name": "status",
+    "nullable": false,
+    "sql_type": "VARCHAR"
+   },
+   {
+    "name": "channel",
+    "nullable": false,
+    "sql_type": "VARCHAR"
+   },
+   {
+    "name": "payment_method",
+    "nullable": false,
+    "sql_type": "VARCHAR"
+   },
+   {
+    "name": "user_tier",
+    "nullable": false,
+    "sql_type": "VARCHAR"
+   },
+   {
+    "name": "region",
+    "nullable": false,
+    "sql_type": "VARCHAR"
+   }
+  ]
+ }
+}
