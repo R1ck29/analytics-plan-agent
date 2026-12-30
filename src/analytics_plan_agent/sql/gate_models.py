@@ -59,19 +59,6 @@ class GateReasonCode(StrEnum):
     IMPLICIT_INTEGER_DIVISION = "IMPLICIT_INTEGER_DIVISION"
 
 
-class DuckDBType(StrEnum):
-    VARCHAR = "VARCHAR"
-    INTEGER = "INTEGER"
-    BIGINT = "BIGINT"
-    HUGEINT = "HUGEINT"
-    DOUBLE = "DOUBLE"
-    FLOAT = "FLOAT"
-    BOOLEAN = "BOOLEAN"
-    DATE = "DATE"
-    TIMESTAMP = "TIMESTAMP"
-    DECIMAL = "DECIMAL"
-
-
 class WarehouseType(StrEnum):
     VARCHAR = "VARCHAR"
     INTEGER = "INTEGER"
@@ -95,25 +82,26 @@ _WAREHOUSE_ALIASES = {
 
 @dataclass(frozen=True)
 class ColumnType:
-    kind: DuckDBType | WarehouseType
+    kind: WarehouseType
     raw: str  # Exact normalized type string, e.g. "VARCHAR", "DECIMAL(12,2)"
 
     @classmethod
     def parse(cls, sql_type: str, dialect: SqlDialect | None = None) -> "ColumnType":
-        """Normalize a warehouse type, or a DuckDB type when no dialect is given."""
-        raw = sql_type.strip().upper()
-        types: type[DuckDBType | WarehouseType] = DuckDBType
+        """Normalize a type name; the three warehouses share one set of spellings."""
         if dialect is not None:
-            types = WarehouseType
-            raw = " ".join(raw.split())
-            raw = _WAREHOUSE_ALIASES.get(raw, raw)
+            SqlDialect(dialect)  # Raises ValueError for an unsupported dialect.
+        raw = " ".join(sql_type.upper().split())
+        raw = _WAREHOUSE_ALIASES.get(raw, raw)
+        # Trino types each string literal by its length. Unlike CHAR, a bounded
+        # VARCHAR neither pads nor compares differently, so the bound is dropped.
+        raw = re.sub(r"VARCHAR\(\s*\d+\s*\)", "VARCHAR", raw)
         decimal = re.fullmatch(r"DECIMAL\((\d+),\s*(\d+)\)", raw)
         if decimal:
             precision, scale = map(int, decimal.groups())
             if 0 <= scale <= precision <= 38 and precision > 0:
-                return cls(types.DECIMAL, f"DECIMAL({precision},{scale})")
-        kind = types(raw)
-        if kind is types.DECIMAL:
+                return cls(WarehouseType.DECIMAL, f"DECIMAL({precision},{scale})")
+        kind = WarehouseType(raw)
+        if kind is WarehouseType.DECIMAL:
             raise ValueError("Expected explicit decimal precision and scale")
         return cls(kind, raw)
 
@@ -184,7 +172,7 @@ class RuntimeGuardReport(StrictModel):
     passed: bool
     describe_checked: bool
     explain_checked: bool
-    # Outer column names exactly as DuckDB binds them on the guarded snapshot.
+    # Outer column names exactly as the warehouse binds the guarded query.
     output_columns: tuple[str, ...] = Field(default=(), frozen=True)
     query_fingerprint: str | None = Field(default=None, frozen=True)
     probes_executed: int

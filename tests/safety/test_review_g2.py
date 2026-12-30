@@ -6,7 +6,9 @@ static gate before its fix.
 """
 
 import re
+from collections import Counter
 from collections.abc import Callable, Iterator
+from dataclasses import replace
 from datetime import date
 from pathlib import Path
 from typing import Literal
@@ -15,11 +17,14 @@ import duckdb
 import pytest
 import sqlglot
 from sqlglot import exp
+from sqlglot.errors import ParseError
 
 from analytics_plan_agent.domain.errors import AnalysisError
 from analytics_plan_agent.domain.models import CompiledQuery, SqlParameter
+from analytics_plan_agent.execution.duckdb_executor import DuckDBExecutor
 from analytics_plan_agent.semantic.catalog import SemanticCatalog
 from analytics_plan_agent.sql import gate_l1, gate_l2, gate_l3
+from analytics_plan_agent.sql.dialects import SqlDialect
 from analytics_plan_agent.sql.gate_models import ColumnType, RawSqlDraft
 from analytics_plan_agent.sql.safety import build_raw_query, check_query_static
 
@@ -151,6 +156,28 @@ def test_major1_repro2_counter_offset_is_rejected(
     assert rejection(build(MAJOR_1_REPRO_2), catalog) == L1_PARSE
 
 
+def refused_in(
+    catalog: SemanticCatalog, dialect: SqlDialect, sql: str
+) -> tuple[str, str]:
+    target = replace(catalog, raw={**catalog.raw, "dialect": dialect.value})
+    return rejection(raw(sql).model_copy(update={"dialect": dialect}), target)
+
+
+@pytest.mark.parametrize("dialect", [SqlDialect.HIVE, SqlDialect.DATABRICKS])
+@pytest.mark.parametrize(
+    "sql",
+    [*MAJOR_1_REPRO_1_VARIANTS.values(), MAJOR_1_REPRO_2],
+    ids=[*MAJOR_1_REPRO_1_VARIANTS, "repro-2"],
+)
+def test_major1_repros_are_refused_by_l1_in_every_dialect(
+    catalog: SemanticCatalog, dialect: SqlDialect, sql: str
+) -> None:
+    code, layer = refused_in(catalog, dialect, sql)
+    assert layer == "L1"
+    hive_name = dialect is SqlDialect.HIVE and "DATE_TRUNC" in sql
+    assert code == ("FORBIDDEN_FUNCTION" if hive_name else "NON_SELECT_STATEMENT")
+
+
 # A projection slot for one call; the surrounding query is otherwise admitted.
 _SLOT = """SELECT {call} AS v, COUNT(1) AS n FROM fact_transactions AS f
 WHERE f.txn_date >= DATE '2026-04-01' AND f.txn_date < DATE '2026-07-01'
@@ -184,6 +211,24 @@ def test_unlisted_spelling_or_arity_is_rejected(
     catalog: SemanticCatalog, call: str
 ) -> None:
     assert rejection(raw(_SLOT.format(call=call)), catalog) == L1_PARSE
+
+
+@pytest.mark.parametrize("dialect", [SqlDialect.HIVE, SqlDialect.DATABRICKS])
+@pytest.mark.parametrize(
+    "call",
+    [
+        *SURPLUS_OR_UNLISTED.values(),
+        "TRUNC(f.txn_date, 'MM', read_csv('/etc/passwd'))",
+        "TRUNC(f.txn_date)",
+        "DATE_SUB(f.txn_date, 1, 2)",
+        "DATEDIFF(f.txn_date, f.txn_date, 'x')",
+        "PMOD(1, 2, 3)",
+    ],
+)
+def test_unlisted_spelling_or_arity_is_refused_by_l1_in_every_dialect(
+    catalog: SemanticCatalog, dialect: SqlDialect, call: str
+) -> None:
+    assert refused_in(catalog, dialect, _SLOT.format(call=call))[1] == "L1"
 
 
 # Admitted calls at admitted arities, which must stay accepted.
@@ -220,7 +265,8 @@ def test_leaf_coverage_alone_rejects_dropped_arguments(
         def get(self, key: str, default: object = None) -> range:  # type: ignore[override]
             return range(1 << 16)
 
-    monkeypatch.setattr(gate_l1, "_CALL_ARITY", AnyArity())
+    arity = {dialect: AnyArity() for dialect in SqlDialect}
+    monkeypatch.setattr(gate_l1, "_CALL_ARITY_BY_DIALECT", arity)
     for sql in [*MAJOR_1_REPRO_1_VARIANTS.values(), MAJOR_1_REPRO_2]:
         assert rejection(build(sql), catalog) == L1_PARSE
 
@@ -234,7 +280,8 @@ def test_slot_in_a_dropped_argument_is_rejected(
         def get(self, key: str, default: object = None) -> range:  # type: ignore[override]
             return range(1 << 16)
 
-    monkeypatch.setattr(gate_l1, "_CALL_ARITY", AnyArity())
+    arity = {dialect: AnyArity() for dialect in SqlDialect}
+    monkeypatch.setattr(gate_l1, "_CALL_ARITY_BY_DIALECT", arity)
     query = compiled(_SLOT.format(call="DATE_TRUNC('month', f.txn_date, ?)"))
     query = query.model_copy(
         update={
@@ -255,7 +302,8 @@ def test_percent_limit_is_rejected(catalog: SemanticCatalog, cap: str) -> None:
 
 
 # MINOR 1, verbatim: FLOAT / FLOAT is a FLOAT in DuckDB, so the UNION casts
-# one branch implicitly while L2 had typed both quotients as DOUBLE.
+# one branch implicitly while L2 had typed both quotients as DOUBLE. So does
+# Trino with a REAL quotient.
 MINOR_1 = """WITH u AS (
   SELECT 'p1' AS tag, f.channel AS ch, CAST(COUNT(1) AS FLOAT) / CAST(1 AS FLOAT) AS r
   FROM fact_transactions AS f
@@ -299,7 +347,6 @@ def test_minor1_average_of_timestamps_is_unclassifiable(
 _TYPES = [
     "INTEGER",
     "BIGINT",
-    "HUGEINT",
     "DOUBLE",
     "FLOAT",
     "DECIMAL(12,2)",
@@ -314,8 +361,29 @@ _CASTS = [
     "FLOAT8", "REAL", "DOUBLE PRECISION", "NUMERIC", "DECIMAL", "DECIMAL(10,2)",
     "TEXT", "STRING", "CHAR", "BPCHAR", "VARCHAR(10)", "BOOL", "LOGICAL",
     "DATETIME", "TIMESTAMP_US", "TIMESTAMP_S", "TIMESTAMPTZ", "SMALLINT",
-    "UBIGINT", "DECIMAL(10)", "FLOAT(30)",
+    "UBIGINT", "DECIMAL(10)", "FLOAT(30)", "HUGEINT",
 ]  # fmt: skip
+
+
+# Type names of DuckDB alone, which the Trino parser does not read.
+_UNPARSED = {
+    f"CAST(x AS {target})"
+    for target in ("SIGNED", "LOGICAL", "TIMESTAMP_US", "TIMESTAMP_S", "UBIGINT")
+}
+# Readable, but not one of the warehouse types, so L2 leaves them unclassified.
+_UNCLASSIFIED = [
+    "INT8", "INT128", "NUMERIC", "DECIMAL", "CHAR", "BPCHAR", "TIMESTAMPTZ",
+    "SMALLINT", "DECIMAL(10)", "FLOAT(30)", "HUGEINT",
+]  # fmt: skip
+# How many of the 100 type pairs each supported expression has a type for.
+_COVERAGE = {
+    **dict.fromkeys(["x / y", "x / NULLIF(y, 0)"], 36),
+    **dict.fromkeys(["(x) / 2", "AVG(x)", "SUM(x)", "COALESCE(SUM(x), 0)"], 60),
+    **dict.fromkeys(["MIN(x)", "MAX(x)", "COUNT(x)"], 100),
+    **{f"CAST(x AS {target})": 100 for target in _TYPES + _CASTS},
+    **{f"CAST(x AS {target})": 0 for target in _UNCLASSIFIED},
+    **dict.fromkeys(_UNPARSED, 0),
+}
 
 
 def _expressions() -> Iterator[str]:
@@ -324,27 +392,125 @@ def _expressions() -> Iterator[str]:
     yield from (f"CAST(x AS {target})" for target in _TYPES + _CASTS)
 
 
+def _static_type(sql: str, x: str, y: str, dialect: SqlDialect) -> str | None:
+    """The type L2 assigns, or the reason it refuses the expression."""
+    schema = {"x": ColumnType.parse(x), "y": ColumnType.parse(y)}
+    sources = {"t": gate_l2._Binding(schema, None)}
+    try:
+        tree = sqlglot.parse_one(f"SELECT {sql} FROM t", read=dialect.value)
+        static = gate_l2._output_type(tree.expressions[0], sources, dialect)
+    except AnalysisError as err:
+        return str(err.details)
+    return static.raw if static else None
+
+
+DIVISION = "IMPLICIT_INTEGER_DIVISION"
+# Where Trino documents another result type than DuckDB binds: it sums integers
+# as BIGINT and REAL as REAL, averages REAL and DECIMAL in their own type, and
+# divides exact numerics exactly, as
+# DECIMAL(min(38, p + ys + max(0, ys - xs)), max(xs, ys)).
+_TRINO_UNARY = {
+    ("SUM(x)", "INTEGER"): "BIGINT",
+    ("SUM(x)", "BIGINT"): "BIGINT",
+    ("SUM(x)", "FLOAT"): "FLOAT",
+    ("COALESCE(SUM(x), 0)", "INTEGER"): "BIGINT",
+    ("COALESCE(SUM(x), 0)", "BIGINT"): "BIGINT",
+    ("COALESCE(SUM(x), 0)", "FLOAT"): "FLOAT",
+    ("AVG(x)", "FLOAT"): "FLOAT",
+    ("AVG(x)", "DECIMAL(12,2)"): "DECIMAL(12,2)",
+    ("AVG(x)", "DECIMAL(38,2)"): "DECIMAL(38,2)",
+    ("(x) / 2", "INTEGER"): DIVISION,
+    ("(x) / 2", "BIGINT"): DIVISION,
+    ("(x) / 2", "DECIMAL(12,2)"): "DECIMAL(12,2)",
+    ("(x) / 2", "DECIMAL(38,2)"): "DECIMAL(38,2)",
+}
+_TRINO_QUOTIENTS = {
+    ("INTEGER", "INTEGER"): DIVISION,
+    ("INTEGER", "BIGINT"): DIVISION,
+    ("INTEGER", "DECIMAL(12,2)"): "DECIMAL(14,2)",
+    ("INTEGER", "DECIMAL(38,2)"): "DECIMAL(14,2)",
+    ("BIGINT", "INTEGER"): DIVISION,
+    ("BIGINT", "BIGINT"): DIVISION,
+    ("BIGINT", "DECIMAL(12,2)"): "DECIMAL(23,2)",
+    ("BIGINT", "DECIMAL(38,2)"): "DECIMAL(23,2)",
+    ("DECIMAL(12,2)", "INTEGER"): "DECIMAL(12,2)",
+    ("DECIMAL(12,2)", "BIGINT"): "DECIMAL(12,2)",
+    ("DECIMAL(12,2)", "DECIMAL(12,2)"): "DECIMAL(14,2)",
+    ("DECIMAL(12,2)", "DECIMAL(38,2)"): "DECIMAL(14,2)",
+    ("DECIMAL(38,2)", "INTEGER"): "DECIMAL(38,2)",
+    ("DECIMAL(38,2)", "BIGINT"): "DECIMAL(38,2)",
+    ("DECIMAL(38,2)", "DECIMAL(12,2)"): "DECIMAL(38,2)",
+    ("DECIMAL(38,2)", "DECIMAL(38,2)"): "DECIMAL(38,2)",
+}
+
+
+def _documented(sql: str, x: str, y: str) -> str | None:
+    if sql in {"x / y", "x / NULLIF(y, 0)"}:
+        return _TRINO_QUOTIENTS.get((x, y))
+    return _TRINO_UNARY.get((sql, x))
+
+
 def test_static_output_types_match_duckdb() -> None:
-    """Each type L2 assigns is DuckDB's bound type; the rest stay unknown."""
+    """Each type L2 assigns is DuckDB's bound type or Trino's documented one."""
     con = duckdb.connect()
-    checked = 0
+    checked: Counter[str] = Counter()
     for left in _TYPES:
         for right in _TYPES:
             con.execute(f"CREATE OR REPLACE TABLE t (x {left}, y {right})")
-            schema = {"x": ColumnType.parse(left), "y": ColumnType.parse(right)}
-            sources = {"t": gate_l2._Binding(schema, None)}
             for sql in _expressions():
-                tree = sqlglot.parse_one(f"SELECT {sql} FROM t", read="duckdb")
-                static = gate_l2._output_type(tree.expressions[0], sources)
+                if sql in _UNPARSED:
+                    with pytest.raises(ParseError):
+                        _static_type(sql, left, right, SqlDialect.TRINO)
+                    continue
+                static = _static_type(sql, left, right, SqlDialect.TRINO)
+                expected = _documented(sql, left, right)
                 if static is None:
+                    assert expected is None, (sql, left, right)
                     continue
                 try:
                     bound = con.execute(f"DESCRIBE SELECT {sql} FROM t").fetchall()
                 except duckdb.Error:
-                    pytest.fail(f"{sql} on ({left}, {right}) typed {static.raw}")
-                assert static.raw == bound[0][1], (sql, left, right)
-                checked += 1
-    assert checked > 500
+                    pytest.fail(f"{sql} on ({left}, {right}) typed {static}")
+                assert static == (expected or bound[0][1]), (sql, left, right)
+                checked[sql] += 1
+    assert checked.total() > 500
+    assert {sql: checked[sql] for sql in _expressions()} == _COVERAGE
+
+
+# The same kinds of expression in all three dialects.
+@pytest.mark.parametrize(
+    ("sql", "x", "y", "trino", "hive", "databricks"),
+    [
+        ("SUM(x)", "INTEGER", "DATE", "BIGINT", "BIGINT", "BIGINT"),
+        ("SUM(x)", "BIGINT", "DATE", "BIGINT", "BIGINT", "BIGINT"),
+        ("SUM(x)", "FLOAT", "DATE", "FLOAT", "DOUBLE", "DOUBLE"),
+        ("COALESCE(SUM(x), 0)", "INTEGER", "DATE", "BIGINT", "BIGINT", "BIGINT"),
+        ("SUM(x)", "DECIMAL(12,2)", "DATE", "DECIMAL(38,2)", "DECIMAL(22,2)", "DECIMAL(22,2)"),
+        ("AVG(x)", "FLOAT", "DATE", "FLOAT", "DOUBLE", "DOUBLE"),
+        ("AVG(x)", "DECIMAL(12,2)", "DATE", "DECIMAL(12,2)", "DECIMAL(16,6)", "DECIMAL(16,6)"),
+        ("AVG(x)", "DECIMAL(38,2)", "DATE", "DECIMAL(38,2)", None, None),
+        ("x / y", "INTEGER", "INTEGER", DIVISION, "DOUBLE", "DOUBLE"),
+        ("x / NULLIF(y, 0)", "BIGINT", "INTEGER", DIVISION, "DOUBLE", "DOUBLE"),
+        ("(x) / 2", "BIGINT", "DATE", DIVISION, "DOUBLE", "DOUBLE"),
+        ("x / y", "FLOAT", "FLOAT", "FLOAT", "DOUBLE", "DOUBLE"),
+        ("x / y", "FLOAT", "DOUBLE", "DOUBLE", "DOUBLE", "DOUBLE"),
+        # DECIMAL(p + ys + max(0, ys - xs), max(xs, ys)), as Trino documents.
+        ("x / y", "DECIMAL(12,2)", "DECIMAL(12,2)", "DECIMAL(14,2)", None, None),
+        ("x / y", "DECIMAL(12,2)", "BIGINT", "DECIMAL(12,2)", None, None),
+        ("x / y", "INTEGER", "DECIMAL(12,2)", "DECIMAL(14,2)", None, None),
+        ("(x) / 2", "DECIMAL(38,2)", "DATE", "DECIMAL(38,2)", None, None),
+    ],
+)  # fmt: skip
+def test_static_output_types_follow_each_dialect(
+    sql: str,
+    x: str,
+    y: str,
+    trino: str | None,
+    hive: str | None,
+    databricks: str | None,
+) -> None:
+    for dialect, expected in zip(SqlDialect, (trino, hive, databricks), strict=True):
+        assert _static_type(sql, x, y, dialect) == expected, dialect
 
 
 # L3 sweep: DESCRIBE calls and probe prefixes ran SQLGlot's regeneration of
@@ -356,34 +522,36 @@ L3_UNION_JOIN = MINOR_1.replace(
 DB = Path("data/generated/ci_small.duckdb")
 
 
-@pytest.fixture(scope="module")
-def db(request: pytest.FixtureRequest) -> Iterator[duckdb.DuckDBPyConnection]:
+@pytest.fixture
+def db(
+    request: pytest.FixtureRequest, catalog: SemanticCatalog
+) -> Iterator[DuckDBExecutor]:
     path = DB if DB.exists() else request.getfixturevalue("small_db")
-    con = duckdb.connect(str(path), read_only=True)
-    yield con
-    con.close()
+    executor = DuckDBExecutor(path, catalog)
+    with executor.snapshot():
+        yield executor
 
 
 @BUILDS
 def test_runtime_guard_runs_cte_source_text(
     catalog: SemanticCatalog,
-    db: duckdb.DuckDBPyConnection,
+    db: DuckDBExecutor,
     build: Build,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     executed: list[str] = []
-    execute = gate_l3.SnapshotGuard.execute
+    probe = DuckDBExecutor._probe
 
     def record(
-        self: gate_l3.SnapshotGuard, sql: str, params: list[SqlParameter]
-    ) -> list[tuple[object, ...]]:
+        self: DuckDBExecutor, sql: str, params: list[SqlParameter]
+    ) -> list[tuple]:
         executed.append(sql)
-        return execute(self, sql, params)
+        return probe(self, sql, params)
 
     def unrendered(*args: object, **kwargs: object) -> str:
         raise AssertionError("a CTE was rendered from the AST")
 
-    monkeypatch.setattr(gate_l3.SnapshotGuard, "execute", record)
+    monkeypatch.setattr(DuckDBExecutor, "_probe", record)
     monkeypatch.setattr(exp.CTE, "sql", unrendered)
     query = build(L3_UNION_JOIN)
     report = gate_l3.check_query_runtime(query, catalog, db)
@@ -396,11 +564,11 @@ def test_runtime_guard_runs_cte_source_text(
 
 def test_cte_spans_disagreeing_with_the_ast_fail_closed() -> None:
     sql = compiled(L3_UNION_JOIN).sql_template
-    tree = sqlglot.parse_one(sql.replace("?", "1"), read="duckdb")
+    tree = sqlglot.parse_one(sql.replace("?", "1"), read="trino")
     assert isinstance(tree, exp.Select)
     ctes = tree.ctes
     with pytest.raises(AnalysisError) as err:
-        gate_l3._cte_sources(sql, ctes[::-1])
+        gate_l3._cte_sources(sql, ctes[::-1], SqlDialect.TRINO)
     assert err.value.rejection is not None
     assert err.value.rejection.reason_code == "TYPE_DRIFT_DETECTED"
     assert err.value.rejection.sub_reason == "SOURCE_SPAN_MISMATCH"

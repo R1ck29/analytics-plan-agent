@@ -1,27 +1,29 @@
-"""Check bound types, physical operators and cardinalities on the execution snapshot."""
+"""Check bound types, physical plans and cardinalities through a warehouse executor."""
 
-import json
 import re
 from collections.abc import Callable, Iterator
-from dataclasses import dataclass, field
-from threading import Timer
+from contextvars import ContextVar
+from dataclasses import dataclass, field, replace
+from math import inf
 from time import monotonic
 from typing import Any, Never
 
-import duckdb
 import sqlglot
 from sqlglot import exp
 from sqlglot.tokens import TokenType
 
 from ..domain.errors import AnalysisError
 from ..domain.models import CompiledQuery, SqlParameter
+from ..execution.executor import WarehouseExecutor
 from ..semantic.catalog import SemanticCatalog
-from .compiler import DIM, SESS, TXN
+from .compiler import DIM
+from .dialects import SqlDialect
 from .fingerprint import fingerprint
 from .gate_l1 import check_join_placement, number_slots, parse_query
 from .gate_l2 import analyze_grains
 from .gate_models import (
     ColumnType,
+    ExplainPlanSummary,
     GateLayer,
     GateMode,
     ProbeMeasurement,
@@ -33,14 +35,9 @@ from .gate_models import (
 
 type Schema = dict[str, ColumnType]
 
-_FORBIDDEN_OPERATORS = {
-    "CROSS_PRODUCT",
-    "NESTED_LOOP_JOIN",
-    "BLOCKWISE_NL_JOIN",
-    "PIECEWISE_MERGE_JOIN",
-    "RECURSIVE_CTE",
-    "REC_CTE",
-}
+# When the guard that is calling an executor must be done, on the monotonic clock.
+# An executor cuts its call off there, since the guard cannot interrupt one.
+guard_deadline: ContextVar[float] = ContextVar("guard_deadline", default=inf)
 
 
 def _fail(reason: str, scope: str | None = None, sub_reason: str = "") -> Never:
@@ -52,31 +49,26 @@ def _fail(reason: str, scope: str | None = None, sub_reason: str = "") -> Never:
     )
 
 
-def _plan_checks(nodes: list[Any], max_rows: int) -> None:
-    if not isinstance(nodes, list) or not nodes:
+def _plan_checks(summary: ExplainPlanSummary, policies: dict[str, Any]) -> None:
+    if summary.has_cross_join or summary.has_nested_loop_join:
         _fail("UNSAFE_PHYSICAL_PLAN")
-    stack = list(nodes)
-    while stack:
-        node = stack.pop()
-        name = node["name"].strip().upper()
-        info = node["extra_info"]
-        children = node["children"]
-        if not name or not isinstance(children, list) or not isinstance(info, dict):
-            _fail("UNSAFE_PHYSICAL_PLAN")
-        stack.extend(children)
-        if name in _FORBIDDEN_OPERATORS:
-            _fail("UNSAFE_PHYSICAL_PLAN")
-        if name.endswith("_JOIN"):
-            conditions = info.get("Conditions")
-            if not conditions or not isinstance(conditions, (str, list)):
-                _fail("UNSAFE_PHYSICAL_PLAN")
-            if re.search(r"\bCAST\s*\(", str(conditions), re.IGNORECASE):
-                _fail("IMPLICIT_JOIN_CAST")
-        if name == "SEQ_SCAN" and info["Table"].split(".")[-1] in {TXN, SESS}:
-            if not info.get("Filters"):
-                _fail("MISSING_DATE_BOUND")
-            if int(info["Estimated Cardinality"]) > max_rows:
-                _fail("SCAN_CARDINALITY_EXCEEDED")
+    if summary.has_implicit_join_cast:
+        _fail("IMPLICIT_JOIN_CAST")
+    if summary.unfiltered_fact_tables:
+        _fail("MISSING_DATE_BOUND")
+    estimates = [
+        (value, limit)
+        for value, limit in (
+            (summary.estimated_scan_rows, policies["max_estimated_scan_rows"]),
+            (summary.estimated_scan_bytes, policies["max_scan_bytes"]),
+        )
+        if value is not None
+    ]
+    # A plan without any estimate is unknown work, not free work.
+    if not estimates or any(value < 0 for value, _ in estimates):
+        _fail("UNSAFE_PHYSICAL_PLAN", sub_reason="MISSING_SCAN_ESTIMATE")
+    if any(value > limit for value, limit in estimates):
+        _fail("SCAN_CARDINALITY_EXCEEDED")
 
 
 def _branches(node: exp.Expr) -> Iterator[exp.Expr]:
@@ -110,17 +102,19 @@ def _source_drift() -> Never:
     _fail("TYPE_DRIFT_DETECTED", sub_reason="SOURCE_SPAN_MISMATCH")
 
 
-def _cte_sources(sql: str, ctes: list[exp.CTE]) -> dict[str, _CteSource]:
+def _cte_sources(
+    sql: str, ctes: list[exp.CTE], dialect: SqlDialect
+) -> dict[str, _CteSource]:
     """Slice every CTE definition and UNION branch out of the source text.
 
-    SQLGlot regenerates SQL from its AST, which may not be the text DuckDB
+    SQLGlot regenerates SQL from its AST, which may not be the text the warehouse
     executes. DESCRIBE calls and probe prefixes therefore run the source spans,
     located by tokens; a span list that disagrees with the AST fails closed.
     """
     if not ctes:
         return {}
-    numbered, _ = number_slots(sql)
-    tokens = sqlglot.Dialect.get_or_raise("duckdb").tokenize(numbered)
+    numbered, _ = number_slots(sql, dialect)
+    tokens = sqlglot.Dialect.get_or_raise(dialect.value).tokenize(numbered)
 
     def text(first: int, last: int) -> str:
         return numbered[tokens[first].start : tokens[last].end + 1]
@@ -167,25 +161,40 @@ def _cte_sources(sql: str, ctes: list[exp.CTE]) -> dict[str, _CteSource]:
     return sources
 
 
-def _prefix(
-    body: exp.Expr,
-    ctes: list[exp.CTE],
-    sources: dict[str, _CteSource],
-    text: str | None = None,
-) -> str:
-    """Retain only transitive dependencies, in original declaration order.
+def _render(body: exp.Expr, dialect: SqlDialect) -> str:
+    """Render a probe body the guard built, naming each slot ``$n`` again."""
 
-    Each definition is its source text. ``text`` is the source text of
-    ``body`` when it has one; a probe body the guard built is rendered.
-    """
+    # transform() does not descend into a replacement, so each one is spelled here.
+    def spell(node: exp.Expr) -> exp.Expr:
+        if isinstance(node, exp.Placeholder):
+            return exp.Var(this=f"${node.name}")
+        if isinstance(node, exp.DateSub):  # Generated as DATE_ADD(d, n * -1).
+            arguments = [
+                child.transform(spell) for child in (node.this, node.expression)
+            ]
+            return exp.Anonymous(this="DATE_SUB", expressions=arguments)
+        if isinstance(node, exp.TsOrDsToDate):  # Implied by Hive's DATEDIFF.
+            return node.this.transform(spell)
+        return node
+
+    return body.transform(spell).sql(dialect.value)
+
+
+def _definitions(
+    body: exp.Expr, ctes: list[exp.CTE], sources: dict[str, _CteSource]
+) -> list[str]:
+    """Source text of the transitive dependencies, in declaration order."""
     wanted = {t.name.casefold() for t in body.find_all(exp.Table)}
     definitions: list[str] = []
     for cte in reversed(ctes):
         if cte.alias.casefold() in wanted:
             definitions.append(sources[cte.alias.casefold()].definition)
             wanted.update(t.name.casefold() for t in cte.this.find_all(exp.Table))
-    prefix = "WITH " + ", ".join(reversed(definitions)) + " " if definitions else ""
-    return prefix + (body.sql("duckdb") if text is None else text)
+    return definitions[::-1]
+
+
+def _statement(definitions: list[str], body: str) -> str:
+    return f"WITH {', '.join(definitions)} {body}" if definitions else body
 
 
 def _bindings(sql: str, params: list[SqlParameter]) -> tuple[str, list[SqlParameter]]:
@@ -203,48 +212,49 @@ def _bindings(sql: str, params: list[SqlParameter]) -> tuple[str, list[SqlParame
 
 @dataclass
 class SnapshotGuard:
-    conn: duckdb.DuckDBPyConnection
+    executor: WarehouseExecutor
     query: CompiledQuery
     catalog: SemanticCatalog
     deadline: float
-    on_db_call: Callable[[], None] | None
     measurements: list[ProbeMeasurement] = field(default_factory=list)
     sources: dict[str, _CteSource] = field(default_factory=dict)
     probes: int = 0
 
-    def execute(self, sql: str, params: list[SqlParameter]) -> list[tuple]:
-        remaining = self.deadline - monotonic()
-        if remaining <= 0:
-            raise AnalysisError("DB_TIMEOUT")
-        timer = Timer(
-            min(remaining, self.catalog.raw["policies"]["probe_timeout_seconds"]),
-            self.conn.interrupt,
-        )
-        timer.start()
+    def call[T](
+        self,
+        method: Callable[[str, list[SqlParameter]], T],
+        sql: str,
+        params: list[SqlParameter],
+    ) -> T:
+        """Run one executor call; the executor bounds it, the guard bounds the sum."""
+        self.check_deadline()
+        token = guard_deadline.set(self.deadline)
         try:
-            if self.on_db_call:
-                self.on_db_call()
-            return self.conn.execute(sql, [p.value for p in params]).fetchall()
-        except duckdb.InterruptException:
-            raise AnalysisError("DB_TIMEOUT") from None
-        except duckdb.Error:
-            _fail("BINDER_ERROR")
+            result = method(sql, params)
+        except AnalysisError as err:
+            if err.code == "DB_ERROR":
+                _fail("BINDER_ERROR")
+            raise
         finally:
-            timer.cancel()
-            timer.join()
+            guard_deadline.reset(token)
+        self.check_deadline()
+        return result
+
+    def check_deadline(self) -> None:
+        if monotonic() >= self.deadline:
+            raise AnalysisError("DB_TIMEOUT")
 
     def columns(
         self, sql: str, params: list[SqlParameter], scope: str
     ) -> list[tuple[str, ColumnType]]:
-        rows = self.execute("DESCRIBE " + sql, params)
-        if not rows:
+        try:
+            result = self.call(self.executor.describe_query, sql, params)
+        except AnalysisError:
+            raise
+        except ValueError:  # A type outside the warehouse contract.
+            _fail("TYPE_DRIFT_DETECTED", scope)
+        if not result:
             _fail("BINDER_ERROR", scope)
-        result = []
-        for name, raw, *_ in rows:
-            try:
-                result.append((name, ColumnType.parse(raw)))
-            except ValueError:
-                _fail("TYPE_DRIFT_DETECTED", scope)
         names = [name.casefold() for name, _ in result]
         if len(set(names)) != len(names):
             _fail("TYPE_DRIFT_DETECTED", scope, "DUPLICATE_CTE_ALIAS")
@@ -252,6 +262,10 @@ class SnapshotGuard:
 
     def schema(self, sql: str, params: list[SqlParameter], scope: str) -> Schema:
         return {name.casefold(): t for name, t in self.columns(sql, params, scope)}
+
+    def key_schema(self, table: str, keys: list[str]) -> Schema:
+        """Bound types of a physical table's join keys."""
+        return self.schema(f"SELECT {', '.join(keys)} FROM {table}", [], table)
 
     def describe(self, tree: exp.Select) -> tuple[list[str], dict[str, Schema]]:
         outer = self.columns(self.query.sql_template, self.query.params, "<root>")
@@ -261,8 +275,8 @@ class SnapshotGuard:
             _fail("PII_COLUMN_EXPOSED", "<root>")
         if len(tree.selects) != len(names):
             _fail("TYPE_DRIFT_DETECTED", "<root>", "OUTPUT_NAME_MISMATCH")
-        # DuckDB generates expression labels and preserves the declared spelling
-        # of a referenced column. An explicit AS supplies the exact output name.
+        # The warehouse generates expression labels and may fold the spelling of a
+        # referenced column. An explicit AS supplies the exact output name.
         for projection, name in zip(tree.selects, names, strict=True):
             if isinstance(projection, exp.Alias) and projection.alias != name:
                 _fail("TYPE_DRIFT_DETECTED", "<root>", "OUTPUT_NAME_MISMATCH")
@@ -271,13 +285,15 @@ class SnapshotGuard:
             ):
                 _fail("TYPE_DRIFT_DETECTED", "<root>", "OUTPUT_NAME_MISMATCH")
         schemas = {}
-        self.sources = _cte_sources(self.query.sql_template, tree.ctes)
+        self.sources = _cte_sources(
+            self.query.sql_template, tree.ctes, self.catalog.dialect
+        )
         for i, cte in enumerate(tree.ctes):
             scope = cte.alias.casefold()
             source = self.sources[scope]
             def_schema = self.schema(
                 *_bindings(
-                    _prefix(cte.this, tree.ctes[:i], self.sources, source.body),
+                    self.statement(cte.this, tree.ctes[:i], source.body),
                     self.query.params,
                 ),
                 scope,
@@ -288,7 +304,7 @@ class SnapshotGuard:
                     _branches(cte.this), source.branches, strict=True
                 ):
                     sql, params = _bindings(
-                        _prefix(branch, tree.ctes[:i], self.sources, text),
+                        self.statement(branch, tree.ctes[:i], text),
                         self.query.params,
                     )
                     if list(self.schema(sql, params, scope).items()) != list(
@@ -297,24 +313,35 @@ class SnapshotGuard:
                         _fail("UNION_TYPE_MISMATCH", scope)
         return names, schemas
 
-    def probe(self, body: exp.Expr, ctes: list[exp.CTE], width: int) -> tuple[int, ...]:
-        if self.probes >= self.catalog.raw["policies"]["max_runtime_probes"]:
+    def statement(self, body: exp.Expr, ctes: list[exp.CTE], text: str) -> str:
+        """Precede the source text of ``body`` with the CTEs it depends on."""
+        return _statement(_definitions(body, ctes, self.sources), text)
+
+    def probe(
+        self, body: exp.Expr, definitions: list[str], width: int
+    ) -> tuple[int, ...]:
+        policies = self.catalog.raw["policies"]
+        if self.probes >= policies["max_runtime_probes"]:
             _fail("QUERY_TOO_COMPLEX")
-        sql, params = _bindings(_prefix(body, ctes, self.sources), self.query.params)
+        statement = _statement(definitions, _render(body, self.catalog.dialect))
+        sql, params = _bindings(statement, self.query.params)
         sql += " LIMIT ?"
         params.append(SqlParameter(kind="integer", source="limit", value=1))
         probe = self.query.model_copy(update={"sql_template": sql, "params": params})
+        # An inventory adds one CTE to a query that may already use all of them.
+        roomier = {**policies, "max_ctes": policies["max_ctes"] + 1}
+        catalog = replace(self.catalog, raw={**self.catalog.raw, "policies": roomier})
         # L1 only: a probe must stay valid when L2 is the layer being bypassed.
-        parse_query(probe, self.catalog, GateMode(probe.origin))
+        parse_query(probe, catalog, GateMode(probe.origin))
         self.probes += 1
-        rows = self.execute(sql, params)
+        rows = self.call(self.executor.execute_probe, sql, params)
         if (
             len(rows) != 1
             or len(rows[0]) != width
             or any(type(v) is not int or v < 0 for v in rows[0])
         ):
             _fail("BINDER_ERROR", sub_reason="INVALID_PROBE_RESULT")
-        return rows[0]
+        return tuple(v for v in rows[0] if type(v) is int)
 
     def measure(self, m: ProbeMeasurement, reason: str) -> None:
         self.measurements.append(m)
@@ -324,24 +351,27 @@ class SnapshotGuard:
     def inventory(
         self, table: exp.Table, keys: list[str], ctes: list[exp.CTE]
     ) -> tuple[int, int]:
-        # The leading non-null constant forces a tuple even for a single key.
-        distinct = exp.Distinct(
-            expressions=[
-                exp.Tuple(
-                    expressions=[
-                        exp.Literal.number(1),
-                        *(
-                            exp.column(k, table.alias_or_name, quoted=True)
-                            for k in keys
-                        ),
-                    ]
-                )
-            ]
+        # GROUP BY keeps NULL keys, which COUNT(DISTINCT key) would skip.
+        columns = [
+            exp.column(k, table.alias_or_name, quoted=True).as_(f"probe_key_{i}")
+            for i, k in enumerate(dict.fromkeys(keys))
+        ]
+        groups = (
+            exp.select(*columns, "COUNT(1) AS grp_rows")
+            .from_(table)
+            .group_by(*(exp.Literal.number(i + 1) for i in range(len(columns))))
         )
+        name = "probe_groups"
+        while name in self.sources:
+            name += "_"
+        definitions = [
+            *_definitions(groups, ctes, self.sources),
+            f"{name} AS ({_render(groups, self.catalog.dialect)})",
+        ]
         body = exp.select(
-            "COUNT(1) AS row_count", exp.Count(this=distinct).as_("distinct_keys")
-        ).from_(table)
-        rows, unique = self.probe(body, ctes, 2)
+            "COALESCE(SUM(grp_rows), 0) AS row_count", "COUNT(1) AS distinct_keys"
+        ).from_(name)
+        rows, unique = self.probe(body, definitions, 2)
         return rows, unique
 
     def dim_pk(self) -> None:
@@ -408,7 +438,8 @@ class SnapshotGuard:
         self.check_unique(right.name, n_right, d_right)
         body = exp.select("COUNT(1) AS row_count").from_(left)
         body.set("joins", [join.copy()])
-        (joined,) = self.probe(body, ctes, 1)
+        definitions = _definitions(body, ctes, self.sources)
+        (joined,) = self.probe(body, definitions, 1)
         bound = min(n_left, n_right) if equal else n_left
         self.measure(
             ProbeMeasurement(
@@ -440,7 +471,7 @@ class SnapshotGuard:
 def _joins(
     tree: exp.Select,
 ) -> Iterator[tuple[exp.Select, exp.Table, exp.Join, list[tuple[str, str]]]]:
-    # Probe every join DuckDB will run: fail closed on one this loop cannot see.
+    # Probe every join the warehouse will run: fail closed on one this loop cannot see.
     check_join_placement(tree, GateLayer.L3_RUNTIME_GUARD)
     for select in tree.find_all(exp.Select):
         for join in select.args.get("joins", []):
@@ -457,32 +488,34 @@ def _joins(
 def check_query_runtime(
     query: CompiledQuery,
     catalog: SemanticCatalog,
-    conn: duckdb.DuckDBPyConnection,
+    executor: WarehouseExecutor,
     *,
     static_report: StaticGateReport | None = None,
-    on_db_call: Callable[[], None] | None = None,
 ) -> RuntimeGuardReport:
-    """Prove the query on the caller's snapshot. Never trust external report metadata."""
+    """Prove the query through ``executor``. Never trust external report metadata."""
     policy = catalog.raw["policies"]
-    guard = SnapshotGuard(
-        conn,
-        query,
-        catalog,
-        monotonic() + policy["runtime_guard_timeout_seconds"],
-        on_db_call,
-    )
+    deadline = monotonic() + policy["runtime_guard_timeout_seconds"]
+    guard = SnapshotGuard(executor, query, catalog, deadline)
     described = explained = False
     rejection = None
     columns: list[str] = []
     try:
         tree, tables, _, _ = parse_query(query, catalog, GateMode(query.origin))
+        if executor.dialect != catalog.dialect:
+            _fail("UNSUPPORTED_DIALECT")
         columns, schemas = guard.describe(tree)
         joins = list(_joins(tree))
         for _, left, join, pairs in joins:
             lhs, rhs = left.name.casefold(), join.this.name.casefold()
-            for name in (lhs, rhs):
-                if name not in schemas:
-                    schemas[name] = guard.schema(name, [], name)
+            for name, keys in (
+                (lhs, [a for a, _ in pairs]),
+                (rhs, [b for _, b in pairs]),
+            ):
+                if name in tables:
+                    schemas[name] = guard.key_schema(name, keys)
+                # Some warehouses label a column "table.column".
+                if not schemas[name].keys() >= set(keys):
+                    _fail("TYPE_DRIFT_DETECTED", name, "OUTPUT_NAME_MISMATCH")
             if any(schemas[lhs][a] != schemas[rhs][b] for a, b in pairs):
                 _fail("JOIN_KEY_TYPE_MISMATCH", f"{lhs}/{rhs}")
         try:
@@ -493,15 +526,15 @@ def check_query_runtime(
             # under the strictest (equal-grain) rules.
             grains = None
         for name, grain in (grains or {}).items():
-            if any(schemas[name][k.output_name] != k.col_type for k in grain.keys):
+            if any(schemas[name].get(k.output_name) != k.col_type for k in grain.keys):
                 _fail("TYPE_DRIFT_DETECTED", name)
         described = True
-        rows = guard.execute(
-            "EXPLAIN (FORMAT JSON) " + query.sql_template, query.params
-        )
         try:
-            _plan_checks(json.loads(rows[0][1]), policy["max_estimated_scan_rows"])
-        except (ValueError, TypeError, IndexError, KeyError, AttributeError) as error:
+            summary = guard.call(
+                executor.explain_query, query.sql_template, query.params
+            )
+            _plan_checks(summary, policy)
+        except (ValueError, TypeError, LookupError, AttributeError) as error:
             if isinstance(error, AnalysisError):
                 raise
             _fail("UNSAFE_PHYSICAL_PLAN")
@@ -513,12 +546,13 @@ def check_query_runtime(
             if name in tables:
                 guard.physical_counts(select, left, join)
             else:
-                keys = (
+                joined = {a for a, _ in pairs}
+                grain_keys = (
                     {k.output_name for k in grains[name].keys}
                     if grains is not None
-                    else {a for a, _ in pairs}
+                    else joined
                 )
-                equal = join.kind == "INNER" and keys == {a for a, _ in pairs}
+                equal = join.kind == "INNER" and grain_keys == joined
                 guard.cte_counts(left, join, pairs, equal, tree.ctes)
     except AnalysisError as err:
         if err.rejection is None:

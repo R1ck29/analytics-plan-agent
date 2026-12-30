@@ -17,6 +17,7 @@ from test_grain_fanout import fan_out
 
 from analytics_plan_agent.domain.errors import AnalysisError
 from analytics_plan_agent.domain.models import CompiledQuery
+from analytics_plan_agent.execution.duckdb_executor import DuckDBExecutor, connect
 from analytics_plan_agent.semantic.catalog import SemanticCatalog
 from analytics_plan_agent.sql.gate_l3 import check_query_runtime
 from analytics_plan_agent.sql.gate_models import RawSqlDraft
@@ -38,11 +39,26 @@ type Builder = Callable[[Rng], str]
 
 
 @pytest.fixture(scope="module")
-def db(request: pytest.FixtureRequest) -> Iterator[duckdb.DuckDBPyConnection]:
-    path = DB if DB.exists() else request.getfixturevalue("small_db")
-    con = duckdb.connect(str(path), read_only=True)
-    yield con
-    con.close()
+def db_path(request: pytest.FixtureRequest) -> Path:
+    return DB if DB.exists() else request.getfixturevalue("small_db")
+
+
+@pytest.fixture(scope="module")
+def db(db_path: Path, catalog: SemanticCatalog) -> Iterator[duckdb.DuckDBPyConnection]:
+    """The oracle's own connection, for queries the gate would refuse.
+
+    A failed query aborts the transaction of an executor's snapshot, so the
+    two never share a connection.
+    """
+    with connect(db_path, catalog) as connection:
+        yield connection
+
+
+@pytest.fixture
+def executor(db_path: Path, catalog: SemanticCatalog) -> Iterator[DuckDBExecutor]:
+    executor = DuckDBExecutor(db_path, catalog)
+    with executor.snapshot():
+        yield executor
 
 
 def _lit(day: date, rng: Rng) -> str:
@@ -417,7 +433,7 @@ def _unit_mismatch(rng: Rng) -> str:
 
 
 def _cast_join(rng: Rng, a_key: str) -> str:
-    """Join keys of different DuckDB types; the binder casts one side."""
+    """Join keys of different types; the binder casts one side."""
     period = _period(rng)
     a = _agg_cte(
         "a",
@@ -540,10 +556,14 @@ def test_generator_is_large_distinct_and_deterministic() -> None:
 
 @pytest.mark.parametrize(("case", "sql"), SAFE_CASES, ids=[c for c, _ in SAFE_CASES])
 def test_safe_raw_sql_is_accepted_and_sound(
-    catalog: SemanticCatalog, db: duckdb.DuckDBPyConnection, case: str, sql: str
+    catalog: SemanticCatalog,
+    executor: DuckDBExecutor,
+    db: duckdb.DuckDBPyConnection,
+    case: str,
+    sql: str,
 ) -> None:
     query = build_raw_query(RawSqlDraft(sql=sql), catalog)
-    report = check_query_runtime(query, catalog, db)
+    report = check_query_runtime(query, catalog, executor)
     assert report.passed, report.rejection
     cursor = db.execute(sql)
     columns = [c[0].casefold() for c in cursor.description]
@@ -567,7 +587,7 @@ def test_unsafe_raw_sql_is_rejected_statically(
 
 
 def test_fanning_unsafe_joins_are_rejected_by_l3_alone(
-    catalog: SemanticCatalog, db: duckdb.DuckDBPyConnection
+    catalog: SemanticCatalog, db: duckdb.DuckDBPyConnection, db_path: Path
 ) -> None:
     fanning = []
     for case, sql in UNSAFE_CASES:
@@ -579,7 +599,12 @@ def test_fanning_unsafe_joins_are_rejected_by_l3_alone(
             continue
         if found:
             fanning.append(case)
-            report = check_query_runtime(_query(sql), catalog, db)
+            executor = DuckDBExecutor(db_path, catalog)
+            with executor.snapshot():
+                report = check_query_runtime(_query(sql), catalog, executor)
             assert not report.passed, case
+            # Refused for what the guard found, not for a query it could not run.
+            assert report.rejection is not None
+            assert report.rejection.reason_code != "BINDER_ERROR", case
     # The oracle is not vacuous: real fan-outs exist among the mutations.
     assert len(fanning) >= 10

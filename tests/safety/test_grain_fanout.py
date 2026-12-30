@@ -8,8 +8,8 @@ most as many rows as its left relation, i.e. each left row matches at most
 one row on the right. Known bypasses are pinned to their exact error codes.
 """
 
-import json
 from collections.abc import Callable, Iterator
+from dataclasses import replace
 from datetime import date
 from decimal import Decimal
 from pathlib import Path
@@ -22,8 +22,10 @@ from sqlglot.optimizer.scope import Scope, traverse_scope
 
 from analytics_plan_agent.domain.errors import AnalysisError
 from analytics_plan_agent.domain.models import AnalysisPlan, CompiledQuery, SqlParameter
+from analytics_plan_agent.execution.duckdb_executor import DuckDBExecutor, connect
 from analytics_plan_agent.semantic.catalog import SemanticCatalog
 from analytics_plan_agent.sql.compiler import compile_query
+from analytics_plan_agent.sql.dialects import SqlDialect
 from analytics_plan_agent.sql.gate_l3 import _plan_checks, check_query_runtime
 from analytics_plan_agent.sql.safety import check_query
 
@@ -31,11 +33,26 @@ DB = Path("data/generated/ci_small.duckdb")
 
 
 @pytest.fixture(scope="module")
-def db(request: pytest.FixtureRequest) -> Iterator[duckdb.DuckDBPyConnection]:
-    path = DB if DB.exists() else request.getfixturevalue("small_db")
-    con = duckdb.connect(str(path), read_only=True)
-    yield con
-    con.close()
+def db_path(request: pytest.FixtureRequest) -> Path:
+    return DB if DB.exists() else request.getfixturevalue("small_db")
+
+
+@pytest.fixture(scope="module")
+def db(db_path: Path, catalog: SemanticCatalog) -> Iterator[duckdb.DuckDBPyConnection]:
+    """The oracle's own connection, for queries the gate would refuse.
+
+    A failed query aborts the transaction of an executor's snapshot, so the
+    two never share a connection.
+    """
+    with connect(db_path, catalog) as connection:
+        yield connection
+
+
+@pytest.fixture
+def executor(db_path: Path, catalog: SemanticCatalog) -> Iterator[DuckDBExecutor]:
+    executor = DuckDBExecutor(db_path, catalog)
+    with executor.snapshot():
+        yield executor
 
 
 def _literal(param: SqlParameter) -> str:
@@ -447,14 +464,14 @@ MUTATIONS: dict[str, Mutation] = {
 def mutants(catalog: SemanticCatalog) -> Iterator[tuple[str, CompiledQuery]]:
     for plan_id, plan in PLANS.items():
         legit = compile_query(plan, catalog)
-        original = sqlglot.parse_one(legit.sql_template, read="duckdb")
+        original = sqlglot.parse_one(legit.sql_template, read="trino")
         for name, mutate in MUTATIONS.items():
             tree = original.copy()
             assert isinstance(tree, exp.Select)
             mutate(tree)
             if name != "identity" and tree == original:
                 continue
-            sql = tree.sql(dialect="duckdb")
+            sql = tree.sql(dialect="trino")
             yield f"{plan_id}/{name}", legit.model_copy(update={"sql_template": sql})
 
 
@@ -711,8 +728,11 @@ REPROS = [
 ]
 
 
-def _query(sql: str, params: list[SqlParameter]) -> CompiledQuery:
+def _query(
+    sql: str, params: list[SqlParameter], dialect: SqlDialect = SqlDialect.TRINO
+) -> CompiledQuery:
     return CompiledQuery(
+        dialect=dialect,
         sql_template=sql,
         params=[],
         referenced_tables=[],
@@ -811,6 +831,7 @@ R4 = [
 )
 def test_r4_repros_rejected_by_every_layer(
     catalog: SemanticCatalog,
+    executor: DuckDBExecutor,
     db: duckdb.DuckDBPyConnection,
     sql: str,
     params: list[SqlParameter],
@@ -824,16 +845,15 @@ def test_r4_repros_rejected_by_every_layer(
     assert static.value.details == "UNCLASSIFIABLE_GRAIN"
     assert static.value.rejection and static.value.rejection.layer == "L4"
     # L3 on its own, as if the static gate had been bypassed.
-    report = check_query_runtime(query, catalog, db)
+    report = check_query_runtime(query, catalog, executor)
     assert not report.passed and report.rejection is not None
     assert report.rejection.reason_code == runtime
     assert report.rejection.layer == "L3"
-    plan = db.execute(
-        "EXPLAIN (FORMAT JSON) " + sql, [p.value for p in params]
-    ).fetchall()
     if cast:
+        summary = executor.explain_query(sql, params)
+        assert summary.has_implicit_join_cast
         with pytest.raises(AnalysisError, match="IMPLICIT_JOIN_CAST"):
-            _plan_checks(json.loads(plan[0][1]), 10**9)
+            _plan_checks(summary, catalog.raw["policies"])
     # The improved oracle sees the multiplication, including the swapped sides.
     assert fan_out(db, query)
 
@@ -867,6 +887,19 @@ UNION_DATE = (
 )
 
 
+DATE_VS_TRUNC = _pair(
+    "CAST(DATE_TRUNC('month', s.session_date) AS DATE)",
+    "DATE_TRUNC('month', f.txn_date)",
+)
+SAME_TYPE_IN_TRINO = {
+    DATE_VS_TRUNC: ("UNSAFE_JOIN", "GRAIN_UNIT_MISMATCH"),
+    UNION_DATE: ("UNSAFE_JOIN", "UNION_GRAIN_MISMATCH"),
+}
+
+
+# Trino's DATE_TRUNC keeps the DATE type, so a CAST to DATE shows up as another
+# grain; in Databricks it returns a TIMESTAMP, so the types already differ.
+@pytest.mark.parametrize("dialect", [SqlDialect.TRINO, SqlDialect.DATABRICKS])
 @pytest.mark.parametrize(
     ("sql", "params", "detail", "sub_reason"),
     [
@@ -878,10 +911,7 @@ UNION_DATE = (
             id="timestamp-vs-varchar",
         ),
         pytest.param(
-            _pair(
-                "CAST(DATE_TRUNC('month', s.session_date) AS DATE)",
-                "DATE_TRUNC('month', f.txn_date)",
-            ),
+            DATE_VS_TRUNC,
             SCAN + SCAN + [LIMIT],
             "JOIN_KEY_TYPE_MISMATCH",
             "",
@@ -908,13 +938,17 @@ UNION_DATE = (
 )
 def test_clean_expression_type_mismatches_rejected_by_l2(
     catalog: SemanticCatalog,
+    dialect: SqlDialect,
     sql: str,
     params: list[SqlParameter],
     detail: str,
     sub_reason: str,
 ) -> None:
+    if dialect is SqlDialect.TRINO:
+        detail, sub_reason = SAME_TYPE_IN_TRINO.get(sql, (detail, sub_reason))
+    target = replace(catalog, raw={**catalog.raw, "dialect": dialect.value})
     with pytest.raises(AnalysisError) as err:
-        check_query(_query(sql, params), catalog)
+        check_query(_query(sql, params, dialect), target)
     assert err.value.details == detail
     assert err.value.rejection is not None
     assert err.value.rejection.layer == "L2"

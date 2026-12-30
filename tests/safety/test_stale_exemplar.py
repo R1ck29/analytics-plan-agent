@@ -4,9 +4,8 @@ import json
 import shutil
 from pathlib import Path
 
-import duckdb
-
 from analytics_plan_agent.config import resource
+from analytics_plan_agent.execution.duckdb_executor import DuckDBExecutor
 from analytics_plan_agent.execution.inspector import DataInspectorProtocol
 from analytics_plan_agent.interfaces.evaluation import matches_snapshot
 from analytics_plan_agent.llm.base import RawSqlPlannerInput, RawSqlPlannerResult
@@ -50,11 +49,13 @@ def test_november_approval_rate_with_stale_october_exemplar(
         Path(__file__).parents[1] / "fixtures/stale_exemplars/october_approval_rate.sql"
     )
     shutil.copy(fixture, directory)
-    with duckdb.connect(str(small_db), read_only=True) as conn:
-        store = ExemplarStore.load(directory, catalog, conn)
+    executor = DuckDBExecutor(small_db, catalog)
+    with executor.snapshot():
+        store = ExemplarStore.load(directory, catalog, executor)
         stale = store.select(QUESTION)[0]
         assert stale.id == "october_approval_rate"
-        cursor = conn.execute(stale.sql)
+        assert executor.connection is not None
+        cursor = executor.connection.execute(stale.sql)
         october_rates = {
             (region, method): rate for region, method, _, _, rate in cursor.fetchall()
         }

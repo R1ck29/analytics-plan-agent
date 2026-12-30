@@ -2,6 +2,7 @@
 
 import shutil
 from collections.abc import Iterator
+from dataclasses import replace
 from datetime import date
 from pathlib import Path
 
@@ -11,8 +12,11 @@ import pytest
 from analytics_plan_agent.config import resource
 from analytics_plan_agent.domain.errors import AnalysisError
 from analytics_plan_agent.domain.models import DateRange
+from analytics_plan_agent.execution.duckdb_executor import DuckDBExecutor
+from analytics_plan_agent.execution.executor import PlanOnlyExecutor
 from analytics_plan_agent.execution.inspector import DuckDBDataInspector
 from analytics_plan_agent.semantic.catalog import SemanticCatalog
+from analytics_plan_agent.sql.dialects import SqlDialect
 from analytics_plan_agent.sql.exemplars import ExemplarStore
 from analytics_plan_agent.sql.gate_models import RawSqlDraft
 from analytics_plan_agent.sql.safety import build_raw_query
@@ -28,23 +32,68 @@ def db_path(request: pytest.FixtureRequest) -> Path:
     return DB if DB.exists() else request.getfixturevalue("small_db")
 
 
-@pytest.fixture(scope="module")
-def db(db_path: Path) -> Iterator[duckdb.DuckDBPyConnection]:
-    con = duckdb.connect(str(db_path), read_only=True)
-    yield con
-    con.close()
+@pytest.fixture
+def db(db_path: Path, catalog: SemanticCatalog) -> Iterator[DuckDBExecutor]:
+    executor = DuckDBExecutor(db_path, catalog)
+    with executor.snapshot():
+        yield executor
 
 
 def test_checked_in_exemplars_pass_every_layer_and_execute(
-    catalog: SemanticCatalog, db: duckdb.DuckDBPyConnection
+    catalog: SemanticCatalog, db: DuckDBExecutor
 ) -> None:
+    before = db.db_calls
     store = ExemplarStore.load(EXEMPLARS, catalog, db)
     assert len(store.exemplars) == 5
+    # The runtime guard describes and explains each one at least.
+    assert db.db_calls - before >= 2 * len(store.exemplars)
+    assert db.connection is not None
     for exemplar in store.exemplars:
         query = build_raw_query(RawSqlDraft(sql=exemplar.sql), catalog)
         assert exemplar.query_fingerprint == query.query_fingerprint
-        rows = db.execute(exemplar.sql).fetchall()
+        rows = db.connection.execute(exemplar.sql).fetchall()
         assert 0 < len(rows) <= catalog.raw["policies"]["max_result_rows"]
+
+
+def _in_dialect(catalog: SemanticCatalog, dialect: SqlDialect) -> SemanticCatalog:
+    return replace(catalog, raw={**catalog.raw, "dialect": dialect.value})
+
+
+@pytest.mark.parametrize("dialect", list(SqlDialect))
+def test_each_dialect_loads_its_own_five_exemplars(
+    catalog: SemanticCatalog, dialect: SqlDialect
+) -> None:
+    store = ExemplarStore.load(EXEMPLARS, _in_dialect(catalog, dialect))
+    suffix = "_hive" if dialect is SqlDialect.HIVE else ""
+    assert {e.metadata.id for e in store.exemplars} == {
+        "category_breakdown_dim_join",
+        "gateway_approval_rate_by_region",
+        f"monthly_channel_conversion{suffix}",
+        "quarterly_volume_summary",
+        "yoy_top_categories_compare",
+    }
+    assert all(dialect in e.metadata.dialects for e in store.exemplars)
+
+
+def test_an_exemplar_declared_for_the_wrong_dialect_fails_closed(
+    tmp_path: Path, catalog: SemanticCatalog
+) -> None:
+    """A Hive label does not make DATE_TRUNC valid Hive."""
+    name = "monthly_channel_conversion.sql"
+    text = (EXEMPLARS / name).read_text(encoding="utf-8")
+    declared = "-- @dialects: trino, databricks"
+    assert declared in text
+    (tmp_path / name).write_text(text.replace(declared, "-- @dialects: hive"))
+    with pytest.raises(AnalysisError) as err:
+        ExemplarStore.load(tmp_path, _in_dialect(catalog, SqlDialect.HIVE))
+    assert err.value.code == "EXEMPLAR_INVALID"
+    assert "SQL_SAFETY_REJECTED" in str(err.value.__cause__)
+
+
+def test_a_plan_only_executor_never_probes(catalog: SemanticCatalog) -> None:
+    """Without a proven boundary the static gate alone validates exemplars."""
+    executor = PlanOnlyExecutor(catalog)
+    assert len(ExemplarStore.load(EXEMPLARS, catalog, executor).exemplars) == 5
 
 
 def test_select_is_deterministic_lexical_ranking(catalog: SemanticCatalog) -> None:
@@ -112,6 +161,16 @@ POISONED = {
 }
 
 
+def test_the_poisoned_header_is_valid_by_itself(
+    tmp_path: Path, catalog: SemanticCatalog
+) -> None:
+    """Each case below therefore fails for its own defect."""
+    body = f"{GROUPED} HAVING COUNT(DISTINCT f.user_id) >= 20 LIMIT 5"
+    text = _header("bad", "fact_transactions") + body
+    (tmp_path / "bad.sql").write_text(text, encoding="utf-8")
+    assert len(ExemplarStore.load(tmp_path, catalog).exemplars) == 1
+
+
 @pytest.mark.parametrize("case", sorted(POISONED))
 def test_poisoned_exemplar_fails_closed(
     tmp_path: Path, catalog: SemanticCatalog, case: str
@@ -135,13 +194,19 @@ def test_duplicate_ids_and_empty_directory_fail_closed(
 
 
 def test_runtime_rejected_exemplar_fails_closed(
-    tmp_path: Path, catalog: SemanticCatalog, db: duckdb.DuckDBPyConnection
+    tmp_path: Path, catalog: SemanticCatalog, db_path: Path
 ) -> None:
     raw = {**catalog.raw, "policies": {**catalog.raw["policies"]}}
     raw["policies"]["max_estimated_scan_rows"] = 1
     shutil.copy(EXEMPLARS / f"{GOOD}.sql", tmp_path)
-    with pytest.raises(AnalysisError, match="EXEMPLAR_INVALID"):
-        ExemplarStore.load(tmp_path, SemanticCatalog(raw), db)
+    strict = SemanticCatalog(raw)
+    executor = DuckDBExecutor(db_path, strict)
+    assert len(ExemplarStore.load(tmp_path, strict).exemplars) == 1
+    with (
+        executor.snapshot(),
+        pytest.raises(AnalysisError, match="EXEMPLAR_INVALID"),
+    ):
+        ExemplarStore.load(tmp_path, strict, executor)
 
 
 @pytest.fixture(scope="module")
@@ -328,3 +393,11 @@ def test_database_errors_fail_closed(tmp_path: Path, catalog: SemanticCatalog) -
         )
     with pytest.raises(AnalysisError, match="DB_ERROR"):
         DuckDBDataInspector(empty, catalog).describe_schema()
+
+
+def test_inspector_refuses_a_warehouse_it_cannot_open(
+    inspector_db: Path, catalog: SemanticCatalog
+) -> None:
+    hive = DuckDBDataInspector(inspector_db, _in_dialect(catalog, SqlDialect.HIVE))
+    with pytest.raises(AnalysisError, match="BOUNDARY_UNVERIFIED"):
+        hive.describe_schema()

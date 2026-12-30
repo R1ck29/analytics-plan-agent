@@ -94,7 +94,7 @@ class AnalysisRequest(StrictModel):
 
 class CompiledQuery(StrictModel):
     origin: Literal["compiled", "raw_sql"] = "compiled"
-    dialect: SqlDialect | Literal["duckdb"] = "duckdb"
+    dialect: SqlDialect = SqlDialect.TRINO
     sql_template: str
     params: list[SqlParameter]
     referenced_tables: list[str]

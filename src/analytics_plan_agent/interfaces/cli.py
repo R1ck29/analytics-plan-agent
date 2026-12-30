@@ -12,6 +12,7 @@ import typer
 from ..config import Settings, resource
 from ..domain.errors import AnalysisError
 from ..domain.models import AnalysisArtifact
+from ..execution.duckdb_executor import DuckDBExecutor
 from ..orchestration.workflow import Workflow
 from ..semantic.catalog import SemanticCatalog
 from ..sql.exemplars import ExemplarStore
@@ -221,17 +222,10 @@ def doctor(db: DB = None, config: Path | None = None) -> None:
     """Check local schema and configuration identity."""
     with errors():
         catalog = SemanticCatalog.load(config or resource("configs/semantic.yaml"))
-        with duckdb.connect(
-            str(db or Settings().db),
-            read_only=True,
-            config={
-                "enable_external_access": "false",
-                "memory_limit": f"{catalog.raw['policies']['runtime_memory_limit_mb']}MB",
-                "threads": "1",
-            },
-        ) as conn:
-            conn.begin()
-            columns = conn.execute(
+        executor = DuckDBExecutor(db or Settings().db, catalog)
+        with executor.snapshot():
+            assert executor.connection is not None
+            columns = executor.connection.execute(
                 "SELECT table_name, column_name, data_type FROM information_schema.columns "
                 "WHERE table_schema='main'"
             ).fetchall()
@@ -242,7 +236,9 @@ def doctor(db: DB = None, config: Path | None = None) -> None:
                 }
                 if {c: typ for t, c, typ in columns if t == table} != expected:
                     raise AnalysisError("SCHEMA_MISMATCH")
-            examples = ExemplarStore.load(resource("configs/exemplars"), catalog, conn)
+            examples = ExemplarStore.load(
+                resource("configs/exemplars"), catalog, executor
+            )
         typer.echo(
             f"Schema OK. Catalog {catalog.version} SHA-256 {catalog.fingerprint}. "
             f"Validated {len(examples.exemplars)} SQL exemplars."

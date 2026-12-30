@@ -1,23 +1,28 @@
 """Pure AST contract tests for the typed CTE classifier. No database is opened."""
 
+from dataclasses import replace
 from datetime import date
 
 import pytest
-from sqlglot import exp, parse_one
 
 from analytics_plan_agent.domain.errors import AnalysisError
 from analytics_plan_agent.domain.models import SqlParameter
 from analytics_plan_agent.semantic.catalog import SemanticCatalog
+from analytics_plan_agent.sql.dialects import SqlDialect
+from analytics_plan_agent.sql.gate_l1 import _parse
 from analytics_plan_agent.sql.gate_l2 import analyze_grains
 from analytics_plan_agent.sql.gate_models import CteJoinPlan, TypedGrain
+
+# The Monday of a date in Hive, whose TRUNC has no week unit.
+HIVE_WEEK = "DATE_SUB(f.session_date, PMOD(DATEDIFF(f.session_date, '1970-01-05'), 7))"
 
 
 def classify(
     catalog: SemanticCatalog, sql: str, params: list[SqlParameter] | None = None
 ) -> tuple[dict[str, TypedGrain], list[CteJoinPlan]]:
-    tree = parse_one(sql, read="duckdb")
-    assert isinstance(tree, exp.Select)
-    return analyze_grains(tree, catalog, params or [])
+    params = params or []
+    tree, _ = _parse(sql, params, catalog.dialect)
+    return analyze_grains(tree, catalog, params)
 
 
 def counts(
@@ -37,65 +42,166 @@ def paired(left: str, right: str | None = None, join: str = "INNER") -> str:
     )
 
 
+def in_dialect(catalog: SemanticCatalog, dialect: SqlDialect) -> SemanticCatalog:
+    return replace(catalog, raw={**catalog.raw, "dialect": dialect.value})
+
+
+@pytest.mark.parametrize("dialect", list(SqlDialect))
 @pytest.mark.parametrize(
     ("key", "canonical", "raw", "group"),
     [
         ("f.region", "col:region", "VARCHAR", "region"),
         ("COALESCE(f.channel, 'UNKNOWN')", "coalesce:channel", "VARCHAR", "k"),
         ("COALESCE(f.converted, false)", "coalesce:converted", "BOOLEAN", "1"),
-        (
-            "DATE_TRUNC('day', f.session_date)",
-            "date_trunc:day",
-            "TIMESTAMP",
-            "DATE_TRUNC('day', f.session_date)",
-        ),
-        (
-            "CAST(DATE_TRUNC('month', f.session_date) AS DATE)",
-            "date_trunc:month:date",
-            "DATE",
-            "1",
-        ),
-        (
-            "GREATEST(DATE_TRUNC('year', f.session_date), DATE '2025-01-01')",
-            "date_trunc:year",
-            "TIMESTAMP",
-            "1",
-        ),
-        (
-            "GREATEST(DATE_TRUNC('week', f.session_date), CAST($1 AS DATE))",
-            "date_trunc:week",
-            "TIMESTAMP",
-            "1",
-        ),
     ],
 )
 def test_key_binding(
-    catalog: SemanticCatalog, key: str, canonical: str, raw: str, group: str
+    catalog: SemanticCatalog,
+    dialect: SqlDialect,
+    key: str,
+    canonical: str,
+    raw: str,
+    group: str,
 ) -> None:
-    params = [SqlParameter(kind="date", source="period", value=date(2025, 1, 1))]
-    grains, joins = classify(catalog, paired(counts(key, group=group)), params)
+    grains, joins = classify(
+        in_dialect(catalog, dialect), paired(counts(key, group=group))
+    )
     assert grains["a"].key_signature() == {(canonical, raw)}
     assert joins[0].classification == "equal_grain"
     assert joins[0].on_pairs == [("k", "k")]
 
 
+# Trino's DATE_TRUNC keeps the DATE type of its argument; Databricks returns a
+# TIMESTAMP and Hive's TRUNC a STRING.
 @pytest.mark.parametrize(
-    ("metric", "raw"),
+    ("dialects", "key", "canonical", "group"),
     [
-        ("MAX(f.amount_usd)", "DECIMAL(12,2)"),
-        ("MIN(f.txn_date)", "DATE"),
-        ("COALESCE(SUM(f.amount_usd), 0)", "DECIMAL(38,2)"),
-        ("SUM(CAST(f.amount_usd AS DOUBLE))", "DOUBLE"),
-        ("SUM(CAST(f.amount_usd AS INTEGER))", "HUGEINT"),
-        ("AVG(f.amount_usd)", "DOUBLE"),
-        ("SUM(f.amount_usd) / COUNT(1)", "DOUBLE"),
+        (
+            {"trino": "DATE", "databricks": "TIMESTAMP"},
+            "DATE_TRUNC('day', f.session_date)",
+            "date_trunc:day",
+            "DATE_TRUNC('day', f.session_date)",
+        ),
+        (
+            {"trino": "DATE", "databricks": "DATE"},
+            "CAST(DATE_TRUNC('month', f.session_date) AS DATE)",
+            "date_trunc:month:date",
+            "1",
+        ),
+        (
+            {"trino": "DATE", "databricks": "TIMESTAMP"},
+            "GREATEST(DATE_TRUNC('year', f.session_date), DATE '2025-01-01')",
+            "date_trunc:year",
+            "1",
+        ),
+        (
+            {"trino": "DATE", "databricks": "TIMESTAMP"},
+            "GREATEST(DATE_TRUNC('week', f.session_date), CAST(? AS DATE))",
+            "date_trunc:week",
+            "1",
+        ),
+        (
+            {"hive": "VARCHAR"},
+            "TRUNC(f.session_date, 'MM')",
+            "date_trunc:month",
+            "1",
+        ),
+        (
+            {"hive": "DATE"},
+            "CAST(TRUNC(f.session_date, 'YEAR') AS DATE)",
+            "date_trunc:year:date",
+            "1",
+        ),
+        (
+            {"hive": "DATE"},
+            f"GREATEST(CAST({HIVE_WEEK} AS DATE), CAST(? AS DATE))",
+            "date_trunc:week",
+            "1",
+        ),
+        ({"hive": "DATE"}, HIVE_WEEK, "date_trunc:week", "k"),
     ],
 )
-def test_metric_binding(catalog: SemanticCatalog, metric: str, raw: str) -> None:
-    grains, _ = classify(
-        catalog, paired(counts("f.channel", table="fact_transactions", metric=metric))
-    )
-    assert grains["a"].output_types["n"].raw == raw
+def test_date_bucket_binding(
+    catalog: SemanticCatalog,
+    dialects: dict[str, str],
+    key: str,
+    canonical: str,
+    group: str,
+) -> None:
+    # The key is projected in both join sides, so its slot is bound twice.
+    start = SqlParameter(kind="date", source="period", value=date(2025, 1, 1))
+    for name, bucket_type in dialects.items():
+        target = in_dialect(catalog, SqlDialect(name))
+        params = [start] * (2 * key.count("?"))
+        grains, joins = classify(target, paired(counts(key, group=group)), params)
+        assert grains["a"].key_signature() == {(canonical, bucket_type)}
+        assert joins[0].classification == "equal_grain"
+        assert joins[0].on_pairs == [("k", "k")]
+
+
+# None: the scale of the type depends on warehouse settings, so L2 must not guess.
+@pytest.mark.parametrize(
+    ("metric", "trino", "hive", "databricks"),
+    [
+        ("MAX(f.amount_usd)", "DECIMAL(12,2)", "DECIMAL(12,2)", "DECIMAL(12,2)"),
+        ("MIN(f.txn_date)", "DATE", "DATE", "DATE"),
+        (
+            "COALESCE(SUM(f.amount_usd), 0)",
+            "DECIMAL(38,2)",
+            "DECIMAL(22,2)",
+            "DECIMAL(22,2)",
+        ),
+        ("SUM(CAST(f.amount_usd AS DOUBLE))", "DOUBLE", "DOUBLE", "DOUBLE"),
+        ("SUM(CAST(f.amount_usd AS INTEGER))", "BIGINT", "BIGINT", "BIGINT"),
+        ("AVG(f.amount_usd)", "DECIMAL(12,2)", "DECIMAL(16,6)", "DECIMAL(16,6)"),
+        ("SUM(f.amount_usd) / COUNT(1)", "DECIMAL(38,2)", None, None),
+        ("CAST(COUNT(1) AS DOUBLE) / COUNT(1)", "DOUBLE", "DOUBLE", "DOUBLE"),
+        ("SUM(CAST(f.amount_usd AS FLOAT))", "FLOAT", "DOUBLE", "DOUBLE"),
+        ("AVG(CAST(f.amount_usd AS FLOAT))", "FLOAT", "DOUBLE", "DOUBLE"),
+    ],
+)
+def test_metric_binding(
+    catalog: SemanticCatalog,
+    metric: str,
+    trino: str | None,
+    hive: str | None,
+    databricks: str | None,
+) -> None:
+    sql = paired(counts("f.channel", table="fact_transactions", metric=metric))
+    for dialect, raw in zip(SqlDialect, (trino, hive, databricks), strict=True):
+        grains, _ = classify(in_dialect(catalog, dialect), sql)
+        output = grains["a"].output_types.get("n")
+        assert (output and output.raw) == raw, dialect
+
+
+@pytest.mark.parametrize("dialect", [SqlDialect.HIVE, SqlDialect.DATABRICKS])
+def test_integer_quotient_is_a_double_outside_trino(
+    catalog: SemanticCatalog, dialect: SqlDialect
+) -> None:
+    sql = paired(counts("f.channel", metric="COUNT(1) / COUNT(1)"))
+    grains, _ = classify(in_dialect(catalog, dialect), sql)
+    output = grains["a"].output_types["n"]
+    assert output is not None and output.raw == "DOUBLE"
+    with pytest.raises(AnalysisError) as error:
+        classify(catalog, sql)
+    assert error.value.details == "IMPLICIT_INTEGER_DIVISION"
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        HIVE_WEEK.replace("'1970-01-05'", "'1970-01-06'"),
+        HIVE_WEEK.replace(", 7)", ", 6)"),
+        "GREATEST(TRUNC(f.session_date, 'MM'), DATE '2025-01-01')",
+    ],
+    ids=["tuesday-anchor", "six-day-week", "string-floor"],
+)
+def test_hive_buckets_that_are_not_calendar_units(
+    catalog: SemanticCatalog, key: str
+) -> None:
+    with pytest.raises(AnalysisError) as error:
+        classify(in_dialect(catalog, SqlDialect.HIVE), paired(counts(key)))
+    assert error.value.details == "UNCLASSIFIABLE_GRAIN"
 
 
 def test_renamed_grain_and_filtered_discriminator(catalog: SemanticCatalog) -> None:
@@ -257,8 +363,6 @@ def test_union_requires_matching_granularity(catalog: SemanticCatalog) -> None:
 
 
 def test_numeric_coalesce_type_range(catalog: SemanticCatalog) -> None:
-    from dataclasses import replace
-
     table_name = "fact_sessions"
     config = catalog.raw["tables"][table_name]
     tables = {

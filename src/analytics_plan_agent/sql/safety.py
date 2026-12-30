@@ -6,7 +6,7 @@ from ..domain.models import CompiledQuery
 from ..semantic.catalog import SemanticCatalog
 from .fingerprint import fingerprint
 from .gate_l1 import parse_query
-from .gate_l2 import analyze_grains
+from .gate_l2 import analyze_grains, check_integer_division
 from .gate_l3 import check_query_runtime
 from .gate_models import GateLayer, GateMode, RawSqlDraft, StaticGateReport, reject
 
@@ -18,6 +18,7 @@ def check_query_static(
     tree, tables, physical, cap = parse_query(query, catalog, mode)
     try:
         _, joins = analyze_grains(tree, catalog, query.params)
+        check_integer_division(tree, catalog, query.params)
     except (SqlglotError, RecursionError, KeyError, IndexError):
         reject("UNCLASSIFIABLE_GRAIN", layer=GateLayer.L4_DENY_DEFAULT)
     policies = catalog.raw["policies"]
@@ -30,7 +31,9 @@ def check_query_static(
     return StaticGateReport(
         mode=mode,
         referenced_tables=sorted(tables),
-        output_columns=[p.output_name or p.sql(dialect="duckdb") for p in tree.selects],
+        output_columns=[
+            p.output_name or p.sql(dialect=catalog.dialect.value) for p in tree.selects
+        ],
         estimated_max_rows=cap,
         cte_names=[cte.alias for cte in tree.ctes],
         cte_joins=joins,
@@ -46,6 +49,7 @@ def check_query(query: CompiledQuery, catalog: SemanticCatalog) -> StaticGateRep
 def build_raw_query(draft: RawSqlDraft, catalog: SemanticCatalog) -> CompiledQuery:
     candidate = CompiledQuery(
         origin="raw_sql",
+        dialect=catalog.dialect,
         sql_template=draft.sql,
         params=draft.params,
         referenced_tables=[],
