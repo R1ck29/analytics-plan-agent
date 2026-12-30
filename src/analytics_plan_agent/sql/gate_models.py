@@ -5,15 +5,17 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import Literal, Never
 
-from pydantic import Field
+from pydantic import Field, model_validator
 
 from ..domain.errors import AnalysisError
 from ..domain.parameters import SqlParameter, StrictModel
+from .dialects import SqlDialect
 
 
 class GateMode(StrEnum):
     COMPILED = "compiled"
     RAW_SQL = "raw_sql"
+    INTERNAL_CONTROL = "internal_control"
 
 
 class GateLayer(StrEnum):
@@ -51,6 +53,10 @@ class GateReasonCode(StrEnum):
     DIM_KEY_NOT_UNIQUE = "DIM_KEY_NOT_UNIQUE"
     CTE_GRAIN_NOT_UNIQUE = "CTE_GRAIN_NOT_UNIQUE"
     JOIN_FANOUT_DETECTED = "JOIN_FANOUT_DETECTED"
+    # Warehouse dialect codes
+    UNSUPPORTED_DIALECT = "UNSUPPORTED_DIALECT"
+    FORBIDDEN_FUNCTION = "FORBIDDEN_FUNCTION"
+    IMPLICIT_INTEGER_DIVISION = "IMPLICIT_INTEGER_DIVISION"
 
 
 class DuckDBType(StrEnum):
@@ -66,21 +72,48 @@ class DuckDBType(StrEnum):
     DECIMAL = "DECIMAL"
 
 
+class WarehouseType(StrEnum):
+    VARCHAR = "VARCHAR"
+    INTEGER = "INTEGER"
+    BIGINT = "BIGINT"
+    DOUBLE = "DOUBLE"
+    FLOAT = "FLOAT"
+    BOOLEAN = "BOOLEAN"
+    DATE = "DATE"
+    TIMESTAMP = "TIMESTAMP"
+    DECIMAL = "DECIMAL"
+
+
+_WAREHOUSE_ALIASES = {
+    "STRING": "VARCHAR",
+    "INT": "INTEGER",
+    "LONG": "BIGINT",
+    "REAL": "FLOAT",
+    "DOUBLE PRECISION": "DOUBLE",
+}
+
+
 @dataclass(frozen=True)
 class ColumnType:
-    kind: DuckDBType
-    raw: str  # Exact normalized DuckDB type string, e.g. "VARCHAR", "DECIMAL(12,2)"
+    kind: DuckDBType | WarehouseType
+    raw: str  # Exact normalized type string, e.g. "VARCHAR", "DECIMAL(12,2)"
 
     @classmethod
-    def parse(cls, duckdb_type: str) -> "ColumnType":
-        raw = duckdb_type.strip().upper()
+    def parse(cls, sql_type: str, dialect: SqlDialect | None = None) -> "ColumnType":
+        """Normalize a warehouse type, or a DuckDB type when no dialect is given."""
+        raw = sql_type.strip().upper()
+        types: type[DuckDBType | WarehouseType] = DuckDBType
+        if dialect is not None:
+            types = WarehouseType
+            raw = " ".join(raw.split())
+            raw = _WAREHOUSE_ALIASES.get(raw, raw)
         decimal = re.fullmatch(r"DECIMAL\((\d+),\s*(\d+)\)", raw)
         if decimal:
             precision, scale = map(int, decimal.groups())
             if 0 <= scale <= precision <= 38 and precision > 0:
-                return cls(DuckDBType.DECIMAL, f"DECIMAL({precision},{scale})")
-        kind = DuckDBType(raw)
-        if kind is DuckDBType.DECIMAL:
+                return cls(types.DECIMAL, f"DECIMAL({precision},{scale})")
+        kind = types(raw)
+        if kind is types.DECIMAL:
             raise ValueError("Expected explicit decimal precision and scale")
         return cls(kind, raw)
 
@@ -158,6 +191,27 @@ class RuntimeGuardReport(StrictModel):
     fanout_ratio: float | None = None
     measurements: list[ProbeMeasurement] = Field(default_factory=list)
     rejection: GateRejection | None = None
+
+
+class ExplainPlanSummary(StrictModel):
+    has_cross_join: bool
+    has_nested_loop_join: bool
+    has_implicit_join_cast: bool
+    unfiltered_fact_tables: list[str] = Field(default_factory=list)
+    # None means the warehouse gave no estimate, which is not the same as zero.
+    estimated_scan_bytes: int | None = None
+    estimated_scan_rows: int | None = None
+
+
+class BoundaryCheckResult(StrictModel):
+    passed: bool
+    unverified_reasons: list[str] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def match_reasons(self) -> "BoundaryCheckResult":
+        if self.passed == bool(self.unverified_reasons):
+            raise ValueError("A failed check needs a reason and a passed one has none")
+        return self
 
 
 class RawSqlDraft(StrictModel):

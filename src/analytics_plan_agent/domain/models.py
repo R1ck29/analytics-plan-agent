@@ -7,6 +7,8 @@ from typing import Literal
 
 from pydantic import Field
 
+from ..execution.boundary import ExecutionMode
+from ..sql.dialects import SqlDialect
 from ..sql.gate_models import GateRejection
 from .parameters import SqlParameter, StrictModel
 
@@ -92,7 +94,7 @@ class AnalysisRequest(StrictModel):
 
 class CompiledQuery(StrictModel):
     origin: Literal["compiled", "raw_sql"] = "compiled"
-    dialect: Literal["duckdb"] = "duckdb"
+    dialect: SqlDialect | Literal["duckdb"] = "duckdb"
     sql_template: str
     params: list[SqlParameter]
     referenced_tables: list[str]
@@ -176,6 +178,8 @@ class AnalysisArtifact(StrictModel):
     error_code: str | None = None
     gate_rejection: GateRejection | None = None
     context_trace: PlannerContextTrace | None = None
+    execution_mode: ExecutionMode = ExecutionMode.PLAN_ONLY
+    boundary_unverified_reasons: list[str] = Field(default_factory=list)
     request: AnalysisRequest
     plan: AnalysisPlan | None = None
     query: CompiledQuery | None = None
