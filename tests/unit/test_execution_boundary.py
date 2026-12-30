@@ -6,9 +6,8 @@ import json
 import subprocess
 import sys
 from collections.abc import Callable, Sequence
-from datetime import UTC, datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta, timezone, tzinfo
 from pathlib import Path
-from zoneinfo import ZoneInfo
 
 import pytest
 from pydantic import ValidationError
@@ -275,6 +274,19 @@ def test_the_current_time_is_used_when_no_clock_is_given() -> None:
     assert reasons(boundary(attestation=old), now=None) == ["ATTESTATION_EXPIRED"]
 
 
+class RepeatedHour(tzinfo):
+    """UTC-4 at fold=0 and UTC-5 at fold=1, without needing the OS tz database."""
+
+    def utcoffset(self, dt: datetime | None) -> timedelta:
+        return timedelta(hours=-5 if dt is not None and dt.fold else -4)
+
+    def dst(self, dt: datetime | None) -> None:
+        return None
+
+    def tzname(self, dt: datetime | None) -> None:
+        return None
+
+
 @pytest.mark.parametrize(
     ("issued", "now", "expires", "expected"),
     [
@@ -291,7 +303,7 @@ def test_validity_uses_absolute_time_across_a_repeated_hour(
     expires: tuple[int, int, int],
     expected: list[str],
 ) -> None:
-    zone = ZoneInfo("America/New_York")
+    zone = RepeatedHour()
 
     def local(clock: tuple[int, int, int]) -> datetime:
         hour, minute, fold = clock
