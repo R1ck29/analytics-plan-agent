@@ -323,32 +323,43 @@ class FixtureWarehouseExecutor:
             raise AnalysisError("FIXTURE_NOT_RECORDED")
         return recorded[key]
 
-    def _check_guard_deadline(self) -> None:
-        if monotonic() >= guard_deadline.get():
+    @contextmanager
+    def _timed(self, deadline: float) -> Iterator[None]:
+        """Refuse a replay that ends late, as a warehouse cuts off such a call."""
+        yield
+        if monotonic() >= deadline:
             raise AnalysisError("DB_TIMEOUT")
+
+    @contextmanager
+    def _probe_call(self) -> Iterator[None]:
+        """Bound a probe by the guard deadline and the attested probe timeout."""
+        now = monotonic()
+        if now >= guard_deadline.get():
+            raise AnalysisError("DB_TIMEOUT")
+        limit = now + self.boundary.limits.probe_timeout_seconds
+        with self._timed(min(guard_deadline.get(), limit)):
+            yield
 
     def describe_query(
         self, sql: str, params: list[SqlParameter]
     ) -> list[tuple[str, ColumnType]]:
         recording, main = self._open()
-        self._check_guard_deadline()
         described = {**recording.scopes, main: recording.describe}
-        return [
-            (name, ColumnType.parse(raw, self.dialect))
-            for name, raw in self._replay(described, sql, params)
-        ]
+        with self._probe_call():
+            columns = self._replay(described, sql, params)
+        return [(name, ColumnType.parse(raw, self.dialect)) for name, raw in columns]
 
     def explain_query(self, sql: str, params: list[SqlParameter]) -> ExplainPlanSummary:
         recording, main = self._open()
-        self._check_guard_deadline()
-        return self._replay({main: recording.explain}, sql, params)
+        with self._probe_call():
+            return self._replay({main: recording.explain}, sql, params)
 
     def execute_probe(
         self, sql: str, params: list[SqlParameter]
     ) -> list[tuple[Cell, ...]]:
         recording, _ = self._open()
-        self._check_guard_deadline()
-        return list(self._replay(recording.probes, sql, params))
+        with self._probe_call():
+            return list(self._replay(recording.probes, sql, params))
 
     def guard(self, query: CompiledQuery) -> RuntimeGuardReport:
         if self._approved_query is None or query != self._approved_query:
@@ -406,13 +417,14 @@ class FixtureWarehouseExecutor:
         check_query_static(query, self.catalog, mode=mode)
         limits = self.boundary.limits
         results = {**recording.controls, main: recording.result}
-        recorded = self._replay(results, query.sql_template, query.params)
-        if recorded.elapsed_ms > limits.query_timeout_seconds * 1000:
-            raise AnalysisError("DB_TIMEOUT")
-        try:
-            result = recorded.decode()
-        except ValueError:
-            raise AnalysisError("RESULT_CONTRACT_FAILED") from None
+        with self._timed(monotonic() + limits.query_timeout_seconds):
+            recorded = self._replay(results, query.sql_template, query.params)
+            if recorded.elapsed_ms > limits.query_timeout_seconds * 1000:
+                raise AnalysisError("DB_TIMEOUT")
+            try:
+                result = recorded.decode()
+            except ValueError:
+                raise AnalysisError("RESULT_CONTRACT_FAILED") from None
         size = len(json.dumps(result.rows, default=str, ensure_ascii=False).encode())
         if len(result.rows) > limits.max_result_rows or size > limits.max_result_bytes:
             raise AnalysisError("RESULT_TOO_LARGE")

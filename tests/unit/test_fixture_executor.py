@@ -9,7 +9,7 @@ from contextlib import AbstractContextManager
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
-from time import monotonic
+from time import monotonic, sleep
 from typing import Any, Literal
 
 import pytest
@@ -467,6 +467,36 @@ def test_a_recorded_overrun_of_the_query_timeout_is_refused(
         replace_recording(recordings, query, result=slow),
         query_timeout_seconds=1,
     )
+    run_fails(executor, tmp_path, query, "DB_TIMEOUT")
+
+
+@pytest.mark.parametrize("slow", ["result", "describe", "explain", "probe"])
+def test_a_slow_replay_is_refused_like_a_slow_warehouse_call(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    catalog: SemanticCatalog,
+    recordings: Recordings,
+    slow: str,
+) -> None:
+    query = compile_query(case_plan("edge_small"), catalog)
+    recorded = recordings[query.query_fingerprint]
+    targets: dict[str, list[object]] = {
+        "result": [recorded.result],
+        "describe": [recorded.describe],
+        "explain": [recorded.explain],
+        "probe": list(recorded.probes.values()),
+    }
+    limit = "query_timeout_seconds" if slow == "result" else "probe_timeout_seconds"
+    executor = proven(catalog, recordings, **{limit: 1})
+    replay = executor._replay
+
+    def delayed(*args: Any) -> object:
+        answer: object = replay(*args)
+        if any(answer is target for target in targets[slow]):
+            sleep(1.1)
+        return answer
+
+    monkeypatch.setattr(executor, "_replay", delayed)
     run_fails(executor, tmp_path, query, "DB_TIMEOUT")
 
 
