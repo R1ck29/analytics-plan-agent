@@ -26,6 +26,11 @@ class ExecutionLimits(StrictModel):
     probe_timeout_seconds: int = Field(gt=0, le=30)
     max_runtime_probes: int = Field(gt=0, le=16)
 
+    def exceeds(self, other: "ExecutionLimits") -> bool:
+        """Whether any numeric limit here is looser than the same one in ``other``."""
+        bounds = other.model_dump(exclude={"read_only"})
+        return any(getattr(self, name) > bound for name, bound in bounds.items())
+
     def policy_fingerprint(self, dialect: SqlDialect, catalog_fingerprint: str) -> str:
         payload = {
             "dialect": dialect,

@@ -1,6 +1,10 @@
 import json
 import socket
+from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from pathlib import Path
+from threading import Event
 from unittest.mock import patch
 
 import pytest
@@ -9,11 +13,17 @@ from recorded import Session, warehouse
 
 from analytics_plan_agent.config import resource
 from analytics_plan_agent.domain.errors import AnalysisError
+from analytics_plan_agent.domain.models import (
+    AnalysisArtifact,
+    CompiledQuery,
+    QueryResult,
+)
 from analytics_plan_agent.execution.boundary import ExecutionMode
 from analytics_plan_agent.execution.executor import PlanOnlyExecutor
 from analytics_plan_agent.execution.fixtures import (
     FixtureAttestationVerifier,
     FixtureMetadataProvider,
+    FixtureWarehouseExecutor,
 )
 from analytics_plan_agent.execution.inspector import (
     AggregateSample,
@@ -641,3 +651,175 @@ def test_raw_sql_runtime_rejection_records_gate_evidence(
     assert (done.status, done.error_code) == ("failed", "SQL_SAFETY_REJECTED")
     assert done.gate_rejection and done.gate_rejection.layer == "L3"
     assert done.result is None
+
+
+# Review round 1: limits of the boundary, the catalog and the approval
+
+SUMMARY = "Show gross volume, transactions and unique users for Q2 2026."
+TREND = "Show monthly average order value and spend per user for Q2 2026."
+MIX = "Show sessions and conversion rate by channel and region for 2025-11."
+JOINED = (
+    f"WITH a AS (SELECT f.channel AS channel, COUNT(1) AS n {TXN} GROUP BY 1 "
+    "HAVING COUNT(DISTINCT f.user_id) >= 20), "
+    "b AS (SELECT s.channel AS channel, COUNT(1) AS m FROM fact_sessions AS s "
+    "WHERE s.session_date >= DATE '2026-04-01' AND s.session_date < DATE '2026-07-01' "
+    "GROUP BY 1 HAVING COUNT(DISTINCT s.user_id) >= 20) "
+    "SELECT a.channel, a.n, b.m FROM a INNER JOIN b ON a.channel = b.channel LIMIT 50"
+)
+
+
+def _limited(catalog: SemanticCatalog, **limits: int) -> FixtureWarehouseExecutor:
+    """The measured answers behind a boundary signed for other limits."""
+    executor = warehouse(catalog)
+    verifier = FixtureAttestationVerifier()
+    policy = executor.boundary.limits.model_copy(update=limits)
+    executor.boundary = verifier.attest(catalog, limits=policy)
+    executor.attestation_verifier = verifier
+    return executor
+
+
+def _plan(flow: Workflow, raw_sql: bool) -> AnalysisArtifact:
+    if raw_sql:
+        return flow.plan_raw_sql("Show transactions by channel.", _Drafts(SAFE))
+    return flow.plan(TREND)
+
+
+def test_a_signed_boundary_above_the_catalog_scan_cap_is_never_offered(
+    tmp_path: Path, catalog: SemanticCatalog
+) -> None:
+    executor = _limited(catalog, max_scan_bytes=100 * 1024**3)
+    flow = Workflow(executor=executor, root=tmp_path)
+    a = flow.plan(SUMMARY)
+    assert (a.status, a.execution_mode) == ("plan_only", ExecutionMode.PLAN_ONLY)
+    assert a.boundary_unverified_reasons == ["LIMITS_EXCEED_CATALOG"]
+    with pytest.raises(AnalysisError, match="APPROVAL_REQUIRED"):
+        flow.approve(a.run_id)
+    assert executor.db_calls == 0
+
+
+@pytest.mark.parametrize("raw_sql", [False, True])
+@pytest.mark.parametrize(
+    "limit",
+    [
+        "max_scan_bytes",
+        "max_result_rows",
+        "max_result_bytes",
+        "query_timeout_seconds",
+        "probe_timeout_seconds",
+        "max_runtime_probes",
+    ],
+)
+def test_a_run_never_uses_looser_limits_than_its_approval(
+    tmp_path: Path, catalog: SemanticCatalog, raw_sql: bool, limit: str
+) -> None:
+    policy = warehouse(catalog).boundary.limits.model_dump()[limit]
+    approved = 1 if limit == "max_result_rows" else policy - 1
+    flow = Workflow(executor=_limited(catalog, **{limit: approved}), root=tmp_path)
+    a = _plan(flow, raw_sql)
+    flow.approve(a.run_id)
+    approval = tmp_path / "runs" / a.run_id / "approval.json"
+    token = approval.read_bytes()
+
+    flow.executor = warehouse(catalog)
+    done = flow.execute(a.run_id)
+    assert (done.status, done.error_code) == ("plan_only", "BOUNDARY_UNVERIFIED")
+    assert done.boundary_unverified_reasons == ["LIMITS_EXCEED_APPROVAL"]
+    assert done.execution_limits == a.execution_limits
+    assert done.result is None and done.db_calls == flow.executor.db_calls == 0
+    assert approval.read_bytes() == token
+
+
+@pytest.mark.parametrize("raw_sql", [False, True])
+def test_an_approval_without_recorded_limits_does_not_run(
+    tmp_path: Path, catalog: SemanticCatalog, raw_sql: bool
+) -> None:
+    flow = Workflow(executor=warehouse(catalog), root=tmp_path)
+    a = _plan(flow, raw_sql)
+    flow.approve(a.run_id)
+    manifest = tmp_path / "runs" / a.run_id / "manifest.json"
+    data = json.loads(manifest.read_text(encoding="utf-8"))
+    del data["artifact"]["execution_limits"]
+    manifest.write_text(json.dumps(data), encoding="utf-8")
+    done = flow.execute(a.run_id)
+    assert done.boundary_unverified_reasons == ["LIMITS_EXCEED_APPROVAL"]
+    assert done.status == "plan_only" and flow.executor.db_calls == 0
+
+
+@pytest.mark.parametrize("raw_sql", [False, True])
+def test_a_run_obeys_an_executor_stricter_than_its_approval(
+    tmp_path: Path, catalog: SemanticCatalog, raw_sql: bool
+) -> None:
+    flow = Workflow(executor=warehouse(catalog), root=tmp_path)
+    a = _plan(flow, raw_sql)
+    flow.approve(a.run_id)
+    flow.executor = _limited(catalog, max_result_rows=1)
+    done = flow.execute(a.run_id)
+    assert (done.status, done.error_code) == ("failed", "RESULT_TOO_LARGE")
+
+
+@pytest.mark.parametrize("raw_sql", [False, True])
+def test_the_boundary_probe_limit_is_enforced_while_planning(
+    tmp_path: Path, catalog: SemanticCatalog, raw_sql: bool
+) -> None:
+    executor = _limited(catalog, max_runtime_probes=1)
+    flow = Workflow(executor=executor, root=tmp_path)
+    a = (
+        flow.plan_raw_sql("Compare transactions and sessions.", _Drafts(JOINED))
+        if raw_sql
+        else flow.plan(MIX)
+    )
+    assert (a.status, a.error_code) == ("failed", "SQL_SAFETY_REJECTED")
+    assert a.query is None and executor.db_calls == 0
+
+
+@pytest.mark.parametrize("shared", ["workflow", "executor"])
+def test_concurrent_approved_runs_do_not_disturb_each_other(
+    tmp_path: Path,
+    catalog: SemanticCatalog,
+    monkeypatch: pytest.MonkeyPatch,
+    shared: str,
+) -> None:
+    """The first run pauses after opening, so an unguarded second run would overlap."""
+    alone = Workflow(executor=warehouse(catalog), root=tmp_path / "alone")
+    questions = [SUMMARY, TREND]
+    expected = []
+    for question in questions:
+        run_id = alone.plan(question).run_id
+        alone.approve(run_id)
+        expected.append(alone.execute(run_id))
+
+    executor = warehouse(catalog)
+    first = Workflow(executor=executor, root=tmp_path)
+    second = (
+        first if shared == "workflow" else Workflow(executor=executor, root=tmp_path)
+    )
+    run_ids = [first.plan(question).run_id for question in questions]
+    for run_id in run_ids:
+        first.approve(run_id)
+
+    opened, overlapped = Event(), Event()
+    approved, run = executor.approved, executor.run
+
+    @contextmanager
+    def opening(directory: Path, run_id: str, query: CompiledQuery) -> Iterator[None]:
+        with approved(directory, run_id, query):
+            (overlapped if opened.is_set() else opened).set()
+            yield
+
+    def pausing(query: CompiledQuery) -> QueryResult:
+        overlapped.wait(0.5)
+        return run(query)
+
+    monkeypatch.setattr(executor, "approved", opening)
+    monkeypatch.setattr(executor, "run", pausing)
+    with ThreadPoolExecutor(2) as pool:
+        early = pool.submit(first.execute, run_ids[0])
+        assert opened.wait(5)
+        late = pool.submit(second.execute, run_ids[1])
+        done = [early.result(10), late.result(10)]
+
+    assert [a.status for a in done] == ["succeeded", "succeeded"]
+    assert [a.db_calls for a in done] == [a.db_calls for a in expected]
+    assert [a.result and a.result.rows for a in done] == [
+        a.result and a.result.rows for a in expected
+    ]

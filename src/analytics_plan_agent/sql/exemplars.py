@@ -8,7 +8,7 @@ from pydantic import Field
 
 from ..domain.errors import AnalysisError
 from ..domain.models import StrictModel
-from ..execution.executor import WarehouseExecutor
+from ..execution.executor import WarehouseExecutor, unmet_boundary
 from ..semantic.catalog import SemanticCatalog
 from .dialects import SqlDialect
 from .gate_models import RawSqlDraft
@@ -62,15 +62,7 @@ def _tokens(text: str) -> set[str]:
 
 def _may_probe(executor: WarehouseExecutor, catalog: SemanticCatalog) -> bool:
     """Whether the boundary proves that automatic execution is safe right now."""
-    boundary = executor.boundary
-    return boundary.can_auto_execute(
-        catalog_dialect=catalog.dialect,
-        executor_dialect=executor.dialect,
-        current_policy_fingerprint=boundary.limits.policy_fingerprint(
-            catalog.dialect, catalog.fingerprint
-        ),
-        verifier=executor.attestation_verifier,
-    )
+    return not unmet_boundary(executor, catalog)
 
 
 class ExemplarStore:

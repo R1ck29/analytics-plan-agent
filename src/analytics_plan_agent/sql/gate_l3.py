@@ -14,7 +14,7 @@ from sqlglot.tokens import TokenType
 
 from ..domain.errors import AnalysisError
 from ..domain.models import CompiledQuery, SqlParameter
-from ..execution.executor import WarehouseExecutor
+from ..execution.executor import WarehouseExecutor, bounded_catalog
 from ..semantic.catalog import SemanticCatalog
 from .compiler import DIM
 from .dialects import SqlDialect
@@ -493,6 +493,7 @@ def check_query_runtime(
     static_report: StaticGateReport | None = None,
 ) -> RuntimeGuardReport:
     """Prove the query through ``executor``. Never trust external report metadata."""
+    catalog = bounded_catalog(catalog, executor.boundary.limits)
     policy = catalog.raw["policies"]
     deadline = monotonic() + policy["runtime_guard_timeout_seconds"]
     guard = SnapshotGuard(executor, query, catalog, deadline)

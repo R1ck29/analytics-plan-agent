@@ -312,6 +312,38 @@ def refuses(
     assert executor.db_calls == 0
 
 
+@pytest.mark.parametrize(
+    "limit",
+    [
+        "max_scan_bytes",
+        "max_result_rows",
+        "max_result_bytes",
+        "query_timeout_seconds",
+        "probe_timeout_seconds",
+        "max_runtime_probes",
+    ],
+)
+def test_a_boundary_looser_than_the_catalog_keeps_the_approval(
+    tmp_path: Path, catalog: SemanticCatalog, recordings: Recordings, limit: str
+) -> None:
+    policies = catalog.raw["policies"]
+    lowered = {**policies, limit: policies[limit] - 1}
+    strict = SemanticCatalog({**catalog.raw, "policies": lowered})
+    query = compile_query(case_plan("en_summary"), strict)
+    executor = proven(strict, recordings, **{limit: policies[limit]})
+    refuses(executor, tmp_path, query, "BOUNDARY_UNVERIFIED", "LIMITS_EXCEED_CATALOG")
+    consume(tmp_path, "run-1", query)
+
+
+def test_a_query_above_the_attested_probe_limit_keeps_the_approval(
+    tmp_path: Path, catalog: SemanticCatalog, recordings: Recordings
+) -> None:
+    query = compile_query(case_plan("en_mix"), catalog)
+    executor = proven(catalog, recordings, max_runtime_probes=1)
+    refuses(executor, tmp_path, query, "SQL_SAFETY_REJECTED", "QUERY_TOO_COMPLEX")
+    consume(tmp_path, "run-1", query)
+
+
 def test_a_query_in_another_dialect_keeps_the_approval(
     tmp_path: Path, catalog: SemanticCatalog, recordings: Recordings
 ) -> None:

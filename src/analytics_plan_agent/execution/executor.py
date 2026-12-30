@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+from threading import Lock
 from typing import TYPE_CHECKING, NoReturn, Protocol
 
 from ..domain.errors import AnalysisError
@@ -38,6 +40,11 @@ class WarehouseExecutor(Protocol):
     def attestation_verifier(self) -> AttestationVerifier | None: ...
     @property
     def db_calls(self) -> int: ...
+    @property
+    def execution_lock(self) -> Lock:
+        """Held for a whole run: the open approval and the call count are shared."""
+        ...
+
     def approved(
         self, directory: Path, run_id: str, query: CompiledQuery
     ) -> AbstractContextManager[None]: ...
@@ -57,6 +64,33 @@ class WarehouseExecutor(Protocol):
     ) -> VerificationReport: ...
 
 
+def catalog_limits(catalog: SemanticCatalog) -> ExecutionLimits:
+    """The loosest limits that the catalog policies allow."""
+    policies = catalog.raw["policies"]
+    return ExecutionLimits(
+        max_scan_bytes=policies.get("max_scan_bytes", _DEFAULT_MAX_SCAN_BYTES),
+        max_result_rows=policies["max_result_rows"],
+        max_result_bytes=policies["max_result_bytes"],
+        query_timeout_seconds=policies["query_timeout_seconds"],
+        probe_timeout_seconds=policies["probe_timeout_seconds"],
+        max_runtime_probes=policies["max_runtime_probes"],
+    )
+
+
+def bounded_catalog(
+    catalog: SemanticCatalog, limits: ExecutionLimits
+) -> SemanticCatalog:
+    """The catalog with its probe and scan caps lowered to stricter ``limits``."""
+    policies = catalog.raw["policies"]
+    caps = {
+        "max_runtime_probes": min(
+            policies["max_runtime_probes"], limits.max_runtime_probes
+        ),
+        "max_scan_bytes": min(policies["max_scan_bytes"], limits.max_scan_bytes),
+    }
+    return replace(catalog, raw={**catalog.raw, "policies": {**policies, **caps}})
+
+
 def unmet_boundary(
     executor: WarehouseExecutor,
     catalog: SemanticCatalog,
@@ -64,7 +98,7 @@ def unmet_boundary(
 ) -> list[str]:
     """Check the executor's boundary afresh; an empty list allows execution."""
     boundary = executor.boundary
-    return boundary.verify_or_reasons(
+    reasons = boundary.verify_or_reasons(
         catalog_dialect=catalog.dialect,
         executor_dialect=executor.dialect,
         current_policy_fingerprint=boundary.limits.policy_fingerprint(
@@ -73,6 +107,9 @@ def unmet_boundary(
         verifier=executor.attestation_verifier,
         query_dialect=query_dialect,
     )
+    if boundary.limits.exceeds(catalog_limits(catalog)):
+        reasons.append("LIMITS_EXCEED_CATALOG")
+    return reasons
 
 
 class PlanOnlyExecutor:
@@ -81,18 +118,10 @@ class PlanOnlyExecutor:
     def __init__(
         self, catalog: SemanticCatalog, *, dialect: SqlDialect = SqlDialect.TRINO
     ) -> None:
-        policies = catalog.raw["policies"]
         self._boundary = ExecutionBoundary(
-            dialect=dialect,
-            limits=ExecutionLimits(
-                max_scan_bytes=policies.get("max_scan_bytes", _DEFAULT_MAX_SCAN_BYTES),
-                max_result_rows=policies["max_result_rows"],
-                max_result_bytes=policies["max_result_bytes"],
-                query_timeout_seconds=policies["query_timeout_seconds"],
-                probe_timeout_seconds=policies["probe_timeout_seconds"],
-                max_runtime_probes=policies["max_runtime_probes"],
-            ),
+            dialect=dialect, limits=catalog_limits(catalog)
         )
+        self.execution_lock = Lock()
 
     @property
     def dialect(self) -> SqlDialect:

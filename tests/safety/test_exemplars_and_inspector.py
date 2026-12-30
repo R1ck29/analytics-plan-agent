@@ -15,6 +15,7 @@ from analytics_plan_agent.execution.approval import issue
 from analytics_plan_agent.execution.boundary import ExecutionMode
 from analytics_plan_agent.execution.executor import PlanOnlyExecutor
 from analytics_plan_agent.execution.fixtures import (
+    FixtureAttestationVerifier,
     FixtureMetadataProvider,
     RecordedSchema,
 )
@@ -87,6 +88,20 @@ def test_a_plan_only_executor_never_probes(catalog: SemanticCatalog) -> None:
     """Without a proven boundary the static gate alone validates exemplars."""
     executor = PlanOnlyExecutor(catalog)
     assert len(ExemplarStore.load(EXEMPLARS, catalog, executor).exemplars) == 5
+
+
+def test_a_boundary_looser_than_the_catalog_never_probes(
+    catalog: SemanticCatalog,
+) -> None:
+    executor = Session(catalog)
+    verifier = FixtureAttestationVerifier()
+    loose = executor.boundary.limits.model_copy(
+        update={"max_scan_bytes": 100 * 1024**3}
+    )
+    executor.boundary = verifier.attest(catalog, limits=loose)
+    executor.attestation_verifier = verifier
+    assert len(ExemplarStore.load(EXEMPLARS, catalog, executor).exemplars) == 5
+    assert executor.db_calls == 0
 
 
 def test_select_is_deterministic_lexical_ranking(catalog: SemanticCatalog) -> None:

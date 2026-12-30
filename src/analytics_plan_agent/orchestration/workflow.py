@@ -24,7 +24,12 @@ from ..domain.models import (
 )
 from ..execution.approval import issue
 from ..execution.boundary import ExecutionMode
-from ..execution.executor import PlanOnlyExecutor, WarehouseExecutor, unmet_boundary
+from ..execution.executor import (
+    PlanOnlyExecutor,
+    WarehouseExecutor,
+    bounded_catalog,
+    unmet_boundary,
+)
 from ..execution.inspector import DataInspectorProtocol
 from ..llm.base import RawSqlPlannerInput, RawSqlPlannerProtocol
 from ..observability.events import record
@@ -139,6 +144,23 @@ class Workflow:
             "execution_limits": self.executor.boundary.limits,
         }
 
+    def _gate_catalog(self) -> SemanticCatalog:
+        """The catalog under the executor's limits where those are stricter."""
+        return bounded_catalog(self.catalog, self.executor.boundary.limits)
+
+    def _refusals(
+        self,
+        executor: WarehouseExecutor,
+        artifact: AnalysisArtifact,
+        query: CompiledQuery,
+    ) -> list[str]:
+        """Why an approved run may not start; it may not exceed the limits shown."""
+        reasons = unmet_boundary(executor, self.catalog, query.dialect)
+        shown = artifact.execution_limits
+        if shown is None or executor.boundary.limits.exceeds(shown):
+            return [*reasons, "LIMITS_EXCEED_APPROVAL"]
+        return reasons
+
     def _withhold(
         self, state: Manifest, reasons: list[str], db_calls: int = 0
     ) -> AnalysisArtifact:
@@ -174,7 +196,7 @@ class Workflow:
                 changes.update(status="unsupported", error_code="UNSUPPORTED_REQUEST")
             else:
                 query = compile_query(plan, self.catalog)
-                check_query(query, self.catalog)
+                check_query(query, self._gate_catalog())
                 changes.update(self._offer(query))
         except AnalysisError as err:
             changes.update(status="failed", error_code=err.code)
@@ -242,7 +264,7 @@ class Workflow:
                 if context.inspector_over_budget:
                     raise AnalysisError("CONTEXT_BUDGET_EXCEEDED")
                 try:
-                    query = build_raw_query(draft, self.catalog)
+                    query = build_raw_query(draft, self._gate_catalog())
                     break
                 except AnalysisError as err:
                     if err.rejection is None or attempt:
@@ -296,22 +318,26 @@ class Workflow:
         return self._save(state)
 
     def execute(self, run_id: str) -> AnalysisArtifact:
+        executor = self.executor
+        with executor.execution_lock:
+            return self._execute(run_id, executor)
+
+    def _execute(self, run_id: str, executor: WarehouseExecutor) -> AnalysisArtifact:
         state = self._load(run_id)
         a = state.artifact
         if a.status != "approved" or not a.query:
             raise AnalysisError("APPROVAL_REQUIRED")
         if a.query.origin == "raw_sql":
-            return self._execute_raw(state)
+            return self._execute_raw(state, executor)
         if not a.plan:
             raise AnalysisError("APPROVAL_REQUIRED")
         # Regenerate from the validated plan and current catalog before consuming approval.
         query = compile_query(a.plan, self.catalog)
         if query != a.query:
             raise AnalysisError("APPROVAL_REQUIRED")
-        if reasons := unmet_boundary(self.executor, self.catalog, query.dialect):
+        if reasons := self._refusals(executor, a, query):
             return self._withhold(state, reasons)
         start = monotonic()
-        executor = self.executor
         calls_before = executor.db_calls
         changes: dict = {}
         try:
@@ -377,7 +403,9 @@ class Workflow:
         state.artifact = a.model_copy(update=changes)
         return self._save(state)
 
-    def _execute_raw(self, state: Manifest) -> AnalysisArtifact:
+    def _execute_raw(
+        self, state: Manifest, executor: WarehouseExecutor
+    ) -> AnalysisArtifact:
         a = state.artifact
         query = a.query
         assert query is not None
@@ -391,10 +419,9 @@ class Workflow:
             != query.query_fingerprint
         ):
             raise AnalysisError("APPROVAL_REQUIRED")
-        if reasons := unmet_boundary(self.executor, self.catalog, query.dialect):
+        if reasons := self._refusals(executor, a, query):
             return self._withhold(state, reasons)
         start = monotonic()
-        executor = self.executor
         calls_before = executor.db_calls
         changes: dict = {}
         try:

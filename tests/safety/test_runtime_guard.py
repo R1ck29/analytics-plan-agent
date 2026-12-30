@@ -316,6 +316,42 @@ def test_guard_probe_budget(catalog: SemanticCatalog) -> None:
     assert replay.call_count == 0
 
 
+def _bounded(catalog: SemanticCatalog, **limits: int) -> Session:
+    """A session whose boundary is signed for stricter limits than the catalog."""
+    executor = Session(catalog)
+    verifier = FixtureAttestationVerifier()
+    policy = executor.boundary.limits.model_copy(update=limits)
+    executor.boundary = verifier.attest(catalog, limits=policy)
+    executor.attestation_verifier = verifier
+    return executor
+
+
+def test_guard_stops_at_the_probe_limit_of_the_boundary(
+    catalog: SemanticCatalog,
+) -> None:
+    query = _raw(RAW_JOIN, catalog)
+    for limit, passed in ((1, False), (3, True)):
+        executor = _bounded(catalog, max_runtime_probes=limit)
+        report = check_query_runtime(query, catalog, executor)
+        assert (report.passed, report.probes_executed) == (passed, limit)
+        if report.rejection:
+            assert report.rejection.reason_code == "QUERY_TOO_COMPLEX"
+
+
+def test_guard_applies_the_scan_limit_of_the_boundary(
+    catalog: SemanticCatalog, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    query = _raw(f"SELECT COUNT(1) AS n {RAW_TXN} LIMIT 1", catalog)
+    for limit, passed in ((99, False), (100, True)):
+        executor = _bounded(catalog, max_scan_bytes=limit)
+        summary = _summary(estimated_scan_bytes=100)
+        monkeypatch.setattr(executor, "explain_query", lambda *_, s=summary: s)
+        report = check_query_runtime(query, catalog, executor)
+        assert report.passed is passed
+        if report.rejection:
+            assert report.rejection.reason_code == "SCAN_CARDINALITY_EXCEEDED"
+
+
 def test_unparseable_explain_fails_closed(catalog: SemanticCatalog) -> None:
     report = _planned(catalog, json.JSONDecodeError("Expecting name", "{not json", 1))
     assert report.describe_checked and not report.explain_checked
