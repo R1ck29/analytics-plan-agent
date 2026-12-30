@@ -14,6 +14,9 @@ CORE = (
     "sql/gate_l3.py",
     "sql/exemplars.py",
     "execution/inspector.py",
+    "execution/boundary.py",
+    "execution/executor.py",
+    "execution/metadata.py",
     "analysis/verifier.py",
 )
 
