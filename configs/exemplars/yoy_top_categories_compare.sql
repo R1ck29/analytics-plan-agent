@@ -4,6 +4,7 @@
 -- @metrics: gross_volume
 -- @dimensions: merchant_category
 -- @tables: fact_transactions, dim_merchants
+-- @dialects: trino, hive, databricks
 -- @notes: Ranks categories on the current quarter and compares the same categories in the previous year.
 -- ---
 WITH totals AS (

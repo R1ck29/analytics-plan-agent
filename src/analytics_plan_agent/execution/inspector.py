@@ -5,6 +5,7 @@ no user-level or merchant-level row can be returned.
 """
 
 from collections.abc import Callable
+from contextlib import AbstractContextManager
 from datetime import date, timedelta
 from decimal import Decimal
 from pathlib import Path
@@ -20,6 +21,7 @@ from ..semantic.catalog import SemanticCatalog
 from ..sql.fingerprint import fingerprint
 from ..sql.gate_models import GateLayer, GateMode, reject
 from ..sql.safety import check_query_static
+from .duckdb_executor import connect
 
 _ALIAS = {"fact_transactions": "f", "fact_sessions": "s", "dim_merchants": "d"}
 _BUCKETS = ("day", "week", "month", "quarter", "year")
@@ -128,16 +130,8 @@ class DuckDBDataInspector:
             raise AnalysisError("INSPECTION_BUDGET_EXCEEDED")
         self._calls += 1
 
-    def _connect(self) -> duckdb.DuckDBPyConnection:
-        return duckdb.connect(
-            str(self.db),
-            read_only=True,
-            config={
-                "enable_external_access": "false",
-                "memory_limit": f"{self._policy['runtime_memory_limit_mb']}MB",
-                "threads": "1",
-            },
-        )
+    def _connect(self) -> AbstractContextManager[duckdb.DuckDBPyConnection]:
+        return connect(self.db, self.catalog)
 
     def _execute(
         self, conn: duckdb.DuckDBPyConnection, sql: str, params: list[object]
@@ -167,6 +161,7 @@ class DuckDBDataInspector:
         version = self.catalog.version
         query = CompiledQuery(
             origin="compiled",
+            dialect=self.catalog.dialect,
             sql_template=sql,
             params=params,
             referenced_tables=[],

@@ -4,6 +4,7 @@
 -- @metrics: transactions, sessions, conversion_rate
 -- @dimensions: month, channel
 -- @tables: fact_transactions, fact_sessions
+-- @dialects: trino, databricks
 -- @notes: Each fact is grouped independently before joining on month and channel.
 -- ---
 WITH txn_agg AS (

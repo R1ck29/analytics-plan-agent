@@ -1,8 +1,14 @@
+import copy
+from collections.abc import Callable
 from datetime import date
+from pathlib import Path
+from typing import Any
 
 import pytest
+import yaml
 from pydantic import ValidationError
 
+from analytics_plan_agent.domain.errors import AnalysisError
 from analytics_plan_agent.domain.models import (
     AnalysisArtifact,
     AnalysisRequest,
@@ -14,7 +20,6 @@ from analytics_plan_agent.sql.dialects import SqlDialect
 from analytics_plan_agent.sql.gate_models import (
     BoundaryCheckResult,
     ColumnType,
-    DuckDBType,
     ExplainPlanSummary,
     GateLayer,
     GateMode,
@@ -29,7 +34,7 @@ from analytics_plan_agent.sql.gate_models import (
 def test_exact_types_and_grain(catalog: SemanticCatalog) -> None:
     amount = catalog.column_type("fact_transactions", "amount_usd")
     assert ColumnType.parse("decimal(12, 2)") == amount
-    assert amount.kind == DuckDBType.DECIMAL
+    assert amount.kind == WarehouseType.DECIMAL
     grain = TypedGrain(
         frozenset({GrainKey("k", "col:amount_usd", amount)}), {"k": amount}
     )
@@ -62,7 +67,15 @@ def test_artifact_round_trip() -> None:
 def test_warehouse_enums_have_only_the_contract_values() -> None:
     assert {d.value for d in SqlDialect} == {"trino", "hive", "databricks"}
     assert {t.value for t in WarehouseType} == {
-        t.value for t in DuckDBType if t is not DuckDBType.HUGEINT
+        "INTEGER",
+        "BIGINT",
+        "DOUBLE",
+        "FLOAT",
+        "DECIMAL",
+        "VARCHAR",
+        "BOOLEAN",
+        "DATE",
+        "TIMESTAMP",
     }
     assert GateMode("internal_control") is GateMode.INTERNAL_CONTROL
     assert {
@@ -106,6 +119,9 @@ def test_warehouse_type_normalization(
         "DECIMAL(0,0)",
         "ARRAY<INT>",
         "TIMESTAMP WITH TIME ZONE",
+        "VARCHAR()",
+        "VARCHAR(MAX)",
+        "CHAR(3)",
     ],
 )
 def test_unsupported_warehouse_types(dialect: SqlDialect, name: str) -> None:
@@ -113,11 +129,27 @@ def test_unsupported_warehouse_types(dialect: SqlDialect, name: str) -> None:
         ColumnType.parse(name, dialect=dialect)
 
 
-@pytest.mark.parametrize("name", ["STRING", "INT", "LONG", "REAL"])
-def test_warehouse_aliases_do_not_change_duckdb_parsing(name: str) -> None:
+@pytest.mark.parametrize(
+    ("name", "raw"),
+    [
+        ("STRING", "VARCHAR"),
+        ("INT", "INTEGER"),
+        ("LONG", "BIGINT"),
+        ("REAL", "FLOAT"),
+        # Trino types a string literal by its length; the bound changes no value.
+        ("varchar(7)", "VARCHAR"),
+        ("VARCHAR( 9 )", "VARCHAR"),
+    ],
+)
+def test_aliases_are_normalized_without_a_dialect(name: str, raw: str) -> None:
+    assert ColumnType.parse(name).raw == raw
+
+
+def test_duckdb_is_not_a_warehouse() -> None:
     with pytest.raises(ValueError):
-        ColumnType.parse(name)
-    assert ColumnType.parse("HUGEINT").kind is DuckDBType.HUGEINT
+        ColumnType.parse("HUGEINT")
+    with pytest.raises(ValueError):
+        ColumnType.parse("INTEGER", dialect="duckdb")  # type: ignore[arg-type]
 
 
 def test_explain_summary_requires_the_plan_flags() -> None:
@@ -155,7 +187,7 @@ def test_artifact_records_the_boundary_and_reads_older_manifests() -> None:
     assert AnalysisArtifact.model_validate_json(noted.model_dump_json()) == noted
 
 
-def test_compiled_query_keeps_duckdb_until_the_dialect_switch() -> None:
+def test_compiled_query_accepts_only_warehouse_dialects() -> None:
     fields = {
         "sql_template": "SELECT 1",
         "params": [],
@@ -165,8 +197,103 @@ def test_compiled_query_keeps_duckdb_until_the_dialect_switch() -> None:
         "semantic_version": "v1",
         "query_fingerprint": "q1",
     }
-    assert CompiledQuery.model_validate(fields).dialect == "duckdb"
+    assert CompiledQuery.model_validate(fields).dialect is SqlDialect.TRINO
     hive = CompiledQuery.model_validate(fields | {"dialect": "hive"})
     assert hive.dialect is SqlDialect.HIVE
-    with pytest.raises(ValidationError):
-        CompiledQuery.model_validate(fields | {"dialect": "postgres"})
+    for unsupported in ("duckdb", "postgres"):
+        with pytest.raises(ValidationError):
+            CompiledQuery.model_validate(fields | {"dialect": unsupported})
+
+
+def _load(tmp_path: Path, raw: dict[str, Any]) -> SemanticCatalog:
+    path = tmp_path / "semantic.yaml"
+    path.write_text(yaml.safe_dump(raw), encoding="utf-8")
+    return SemanticCatalog.load(path)
+
+
+@pytest.mark.parametrize("dialect", list(SqlDialect))
+def test_catalog_loads_in_every_dialect(
+    tmp_path: Path, catalog: SemanticCatalog, dialect: SqlDialect
+) -> None:
+    loaded = _load(tmp_path, {**catalog.raw, "dialect": dialect.value})
+    assert loaded.dialect is dialect
+
+
+def test_checked_in_catalog_defaults(catalog: SemanticCatalog) -> None:
+    policies = catalog.raw["policies"]
+    assert catalog.dialect is SqlDialect.TRINO
+    assert policies["max_scan_bytes"] == 50 * 1024**3
+    assert policies["default_execution_mode"] == "plan_only"
+    assert "runtime_memory_limit_mb" not in policies
+
+
+def _set_template(
+    raw: dict[str, Any], dialect: str, template: str, unit: str = "month"
+) -> None:
+    raw["dimensions"][unit]["expression_templates"][dialect] = template
+
+
+INVALID_CATALOGS: dict[str, Callable[[dict[str, Any]], object]] = {
+    "duckdb": lambda raw: raw.update(dialect="duckdb"),
+    "no-dialect": lambda raw: raw.pop("dialect"),
+    "missing-template": lambda raw: raw["dimensions"]["month"][
+        "expression_templates"
+    ].pop("hive"),
+    "extra-template": lambda raw: _set_template(
+        raw, "duckdb", "DATE_TRUNC('month', {date_col})"
+    ),
+    # SQLGlot parses DATE_TRUNC in Hive, which has no such function.
+    "hive-date-trunc": lambda raw: _set_template(
+        raw, "hive", "CAST(DATE_TRUNC('month', {date_col}) AS DATE)"
+    ),
+    "trino-trunc": lambda raw: _set_template(raw, "trino", "TRUNC({date_col}, 'MM')"),
+    "side-effect": lambda raw: _set_template(
+        raw, "hive", "CAST(REFLECT('java.lang.System', 'exit', {date_col}) AS DATE)"
+    ),
+    # Each of these is valid SQL that would silently aggregate by another period.
+    "daily-week": lambda raw: _set_template(
+        raw, "trino", "CAST({date_col} AS DATE)", "week"
+    ),
+    "month-as-week": lambda raw: _set_template(
+        raw, "databricks", "DATE_TRUNC('month', {date_col})", "week"
+    ),
+    "tuesday-week": lambda raw: _set_template(
+        raw,
+        "hive",
+        raw["dimensions"]["week"]["expression_templates"]["hive"].replace(
+            "1970-01-05", "1970-01-06"
+        ),
+        "week",
+    ),
+    "string-month": lambda raw: _set_template(raw, "hive", "TRUNC({date_col}, 'MM')"),
+    "positional-field": lambda raw: _set_template(
+        raw, "trino", "DATE_TRUNC('month', {})"
+    ),
+    "unknown-field": lambda raw: _set_template(
+        raw, "trino", "DATE_TRUNC('month', {other})"
+    ),
+    "scan-cap": lambda raw: raw["policies"].update(max_scan_bytes=50 * 1024**3 + 1),
+    "no-scan-cap": lambda raw: raw["policies"].pop("max_scan_bytes"),
+    "auto-execution": lambda raw: raw["policies"].update(
+        default_execution_mode="auto_exec_enabled"
+    ),
+}
+
+
+@pytest.mark.parametrize("case", INVALID_CATALOGS)
+def test_invalid_catalogs_fail_closed(
+    tmp_path: Path, catalog: SemanticCatalog, case: str
+) -> None:
+    raw = copy.deepcopy(catalog.raw)
+    INVALID_CATALOGS[case](raw)
+    with pytest.raises(AnalysisError, match="CATALOG_INVALID"):
+        _load(tmp_path, raw)
+
+
+def test_a_template_may_cast_its_bucket_to_a_date(
+    tmp_path: Path, catalog: SemanticCatalog
+) -> None:
+    raw = copy.deepcopy(catalog.raw)
+    template = "CAST(DATE_TRUNC('month', {date_col}) AS DATE)"
+    _set_template(raw, "databricks", template)
+    assert _load(tmp_path, raw).raw == raw

@@ -4,6 +4,7 @@
 -- @metrics: gross_volume, avg_order_value
 -- @dimensions: merchant_category
 -- @tables: fact_transactions, dim_merchants
+-- @dialects: trino, hive, databricks
 -- @notes: Preserves uncategorized payments and suppresses categories below the user threshold.
 -- ---
 SELECT COALESCE(d.merchant_category, 'UNKNOWN') AS merchant_category,

@@ -6,15 +6,16 @@ leading Table rather than to the SELECT, so each analyzer reading
 runtime gates and executed before its fix.
 """
 
-import duckdb
 import pytest
 import sqlglot
 from sqlglot import exp
-from test_review_g2 import BUILDS, Build, compiled, db, rejection
+from test_review_g2 import BUILDS, Build, compiled, db, refused_in, rejection
 
 from analytics_plan_agent.domain.errors import AnalysisError
+from analytics_plan_agent.execution.duckdb_executor import DuckDBExecutor
 from analytics_plan_agent.semantic.catalog import SemanticCatalog
 from analytics_plan_agent.sql import gate_l2, gate_l3
+from analytics_plan_agent.sql.dialects import SqlDialect
 from analytics_plan_agent.sql.gate_models import GateRejection, RawSqlDraft
 from analytics_plan_agent.sql.safety import build_raw_query, check_query_static
 
@@ -94,7 +95,7 @@ CASES = pytest.mark.parametrize("sql", ALL.values(), ids=list(ALL))
 @pytest.mark.parametrize("sql", SIBLINGS.values(), ids=list(SIBLINGS))
 def test_siblings_attach_a_join_outside_their_select(sql: str) -> None:
     assert sql not in REPROS.values()
-    tree = sqlglot.parse_one(sql, read="duckdb")
+    tree = sqlglot.parse_one(sql, read="trino")
     assert any(not isinstance(j.parent, exp.Select) for j in tree.find_all(exp.Join))
 
 
@@ -104,6 +105,14 @@ def test_detached_joins_are_rejected(
     catalog: SemanticCatalog, build: Build, sql: str
 ) -> None:
     assert rejection(build(sql), catalog) == DETACHED
+
+
+@pytest.mark.parametrize("dialect", [SqlDialect.HIVE, SqlDialect.DATABRICKS])
+@CASES
+def test_detached_joins_are_rejected_in_every_dialect(
+    catalog: SemanticCatalog, dialect: SqlDialect, sql: str
+) -> None:
+    assert refused_in(catalog, dialect, sql) == DETACHED
 
 
 @CASES
@@ -119,7 +128,7 @@ def test_detached_joins_in_raw_drafts_are_rejected(
 @BUILDS
 @pytest.mark.parametrize("sql", REPROS.values(), ids=list(REPROS))
 def test_runtime_guard_rejects_detached_joins(
-    catalog: SemanticCatalog, db: duckdb.DuckDBPyConnection, build: Build, sql: str
+    catalog: SemanticCatalog, db: DuckDBExecutor, build: Build, sql: str
 ) -> None:
     report = gate_l3.check_query_runtime(build(sql), catalog, db)
     assert not report.passed
@@ -129,7 +138,7 @@ def test_runtime_guard_rejects_detached_joins(
 
 
 def _unchecked_tree(sql: str) -> exp.Select:
-    tree = sqlglot.parse_one(compiled(sql).sql_template, read="duckdb")
+    tree = sqlglot.parse_one(compiled(sql).sql_template, read="trino")
     assert isinstance(tree, exp.Select)
     return tree
 
@@ -161,7 +170,7 @@ def test_runtime_join_planner_fails_closed_on_detached_joins(sql: str) -> None:
 
 @BUILDS
 def test_from_first_without_a_join_still_passes(
-    catalog: SemanticCatalog, db: duckdb.DuckDBPyConnection, build: Build
+    catalog: SemanticCatalog, db: DuckDBExecutor, build: Build
 ) -> None:
     sql = """FROM fact_transactions AS f
 SELECT f.channel, COUNT(1) AS n

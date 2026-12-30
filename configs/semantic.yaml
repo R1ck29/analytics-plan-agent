@@ -1,6 +1,6 @@
 version: "1.0.0"
 dataset_id: "synthetic_payments_v1"
-dialect: "duckdb"
+dialect: "trino"
 timezone: "UTC"
 
 tables:
@@ -141,12 +141,19 @@ derived_metrics:
 dimensions:
   month:
     source_table: "fact"
-    expression_template: "DATE_TRUNC('month', {date_col})"
+    expression_templates:
+      trino: "DATE_TRUNC('month', {date_col})"
+      hive: "CAST(TRUNC({date_col}, 'MM') AS DATE)"
+      databricks: "DATE_TRUNC('month', {date_col})"
     type: "date"
     filterable: false
   week:
     source_table: "fact"
-    expression_template: "DATE_TRUNC('week', {date_col})"
+    expression_templates:
+      trino: "DATE_TRUNC('week', {date_col})"
+      # 1970-01-05 is a Monday, so this is the Monday of the week, as in Trino.
+      hive: "CAST(DATE_SUB({date_col}, PMOD(DATEDIFF({date_col}, '1970-01-05'), 7)) AS DATE)"
+      databricks: "DATE_TRUNC('week', {date_col})"
     type: "date"
     filterable: false
   channel:
@@ -217,6 +224,7 @@ policies:
   max_runtime_probes: 16
   probe_timeout_seconds: 10
   runtime_guard_timeout_seconds: 30
-  runtime_memory_limit_mb: 256
+  max_scan_bytes: 53687091200
+  default_execution_mode: "plan_only"
   max_estimated_scan_rows: 5000000
   max_inspection_calls: 10

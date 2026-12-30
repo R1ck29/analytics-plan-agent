@@ -74,38 +74,38 @@ def _base(row: dict[str, Cell], name: str) -> Decimal:
 class Controls:
     catalog: SemanticCatalog
     run: Runner
+    # Runs the one control the gate admits only in GateMode.INTERNAL_CONTROL.
+    run_control: Runner
 
-    def counts(
-        self,
-        body: str,
-        bindings: Bindings,
-        tables: set[str],
-        distinct: str | None = None,
-        ctes: str = "",
-    ) -> tuple[int, int]:
-        projection = "COUNT(1) AS population"
-        columns = ["population"]
-        if distinct:
-            projection += f", COUNT(DISTINCT {distinct}) AS distinct_keys"
-            columns.append("distinct_keys")
-        # The gate admits only a top-level WITH, so upstream CTEs precede audit.
-        prefix = f"{ctes}, " if ctes else ""
-        sql = f"WITH {prefix}audit AS ({body}) SELECT {', '.join(columns)} FROM audit LIMIT {bindings.limit(1)}"
-        sql = sql.replace("{projection}", projection)
-        row = self.run(
-            build_query(sql, bindings, tables, columns, 1, self.catalog)
-        ).rows[0]
-        population = int(_decimal(row["population"]))
-        keys = int(_decimal(row["distinct_keys"])) if distinct else population
-        return population, keys
+    def _count_rows(
+        self, run: Runner, name: str, body: str, scan: FactScan, column: str
+    ) -> int:
+        # The gate admits only a top-level WITH, so the counted CTE precedes audit.
+        sql = (
+            f"WITH {name} AS ({body}), audit AS (SELECT COUNT(1) AS {column} "
+            f"FROM {name}) SELECT {column} FROM audit LIMIT {scan.bindings.limit(1)}"
+        )
+        tables = {scan.table, DIM} if scan.joins_dimension else {scan.table}
+        query = build_query(sql, scan.bindings, tables, [column], 1, self.catalog)
+        return int(_decimal(run(query).rows[0][column]))
+
+    def surviving_groups(self, scan: FactScan, metric: str, label: str) -> int:
+        body = scan.aggregate([metric], label)
+        return self._count_rows(self.run, "buckets", body, scan, "population")
 
     def raw_groups(self, scan: FactScan) -> int:
-        grain = ", ".join(scan.dimension(d) for d in scan.plan.dimensions)
-        source = scan.population()
-        tables = {scan.table, DIM} if scan.joins_dimension else {scan.table}
-        return self.counts(
-            "SELECT {projection} " + source, scan.bindings, tables, f"({grain})"
-        )[1]
+        """Count the groups before small-group suppression; none of them is shown."""
+        keys = [
+            f"{scan.dimension(d)} AS d{i}"
+            for i, d in enumerate(scan.plan.dimensions, start=1)
+        ]
+        positions = ", ".join(str(i + 1) for i in range(len(keys)))
+        body = (
+            f"SELECT {', '.join(keys)}, COUNT(1) AS grp_rows {scan.population()} "
+            f"GROUP BY {positions}"
+        )
+        run = self.run_control
+        return self._count_rows(run, "raw_buckets", body, scan, "distinct_keys")
 
 
 def _check_suppression_warnings(
@@ -137,15 +137,7 @@ def _check_suppression_warnings(
             groups = controls.raw_groups(scan)
             scan = FactScan(table, plan, period, controls.catalog, Bindings())
             metric = "transactions" if table == TXN else "sessions"
-            aggregate = scan.aggregate([metric], label)
-            tables = {table, DIM} if scan.joins_dimension else {table}
-            surviving = controls.counts(
-                "SELECT {projection} FROM buckets",
-                scan.bindings,
-                tables,
-                ctes=f"buckets AS ({aggregate})",
-            )[0]
-            missing |= surviving < groups
+            missing |= controls.surviving_groups(scan, metric, label) < groups
     if missing:
         audit.warn(
             "SMALL_GROUP_SUPPRESSED",
@@ -305,9 +297,14 @@ def verify(
     catalog: SemanticCatalog,
     run: Runner,
     *,
+    run_control: Runner | None = None,
     runtime_guard: RuntimeGuardReport | None = None,
 ) -> VerificationReport:
-    """Fail closed on malformed rows. The runner applies the AST gate to each control."""
+    """Fail closed on malformed rows. The runner applies the AST gate to each control.
+
+    ``run_control`` runs the group count before suppression, which a gate in
+    COMPILED mode refuses; without it that control goes through ``run``.
+    """
     audit = Audit()
     try:
         static = check_query(query, catalog)
@@ -322,7 +319,7 @@ def verify(
     ):
         audit.check("Result columns and cardinality", False, "RESULT_CONTRACT_FAILED")
         return audit.report()
-    controls = Controls(catalog, run)
+    controls = Controls(catalog, run, run_control or run)
     try:
         if runtime_guard is not None:
             _record_guard(runtime_guard, audit)

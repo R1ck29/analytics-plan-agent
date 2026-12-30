@@ -1,4 +1,4 @@
-"""Compile a validated logical plan into bounded, positional DuckDB SQL."""
+"""Compile a validated logical plan into bounded, positional warehouse SQL."""
 
 from dataclasses import dataclass, field
 from datetime import date
@@ -87,7 +87,8 @@ class FactScan:
     def dimension(self, name: str) -> str:
         rule = self.catalog.raw["dimensions"][name]
         if rule["type"] == "date":
-            bucket = rule["expression_template"].format(date_col=self.date_column)
+            template = rule["expression_templates"][self.catalog.dialect.value]
+            bucket = template.format(date_col=self.date_column)
             return f"GREATEST({bucket}, CAST({self.bindings.period(self.period.start)} AS DATE))"
         expr = rule["expression"]
         return f"{self.alias}.{expr}" if expr.isidentifier() else expr
@@ -153,6 +154,7 @@ def build_query(
     catalog: SemanticCatalog,
 ) -> CompiledQuery:
     return CompiledQuery(
+        dialect=catalog.dialect,
         sql_template=sql,
         params=bindings.params,
         referenced_tables=sorted(tables),

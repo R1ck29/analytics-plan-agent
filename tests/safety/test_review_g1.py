@@ -6,6 +6,7 @@ repro binds the same literals as positional parameters.
 
 import re
 from collections.abc import Callable, Iterator
+from dataclasses import replace
 from datetime import date
 from pathlib import Path
 from typing import Literal
@@ -18,6 +19,7 @@ from sqlglot import exp
 from analytics_plan_agent.domain.errors import AnalysisError
 from analytics_plan_agent.domain.models import CompiledQuery, SqlParameter
 from analytics_plan_agent.semantic.catalog import SemanticCatalog
+from analytics_plan_agent.sql.dialects import SqlDialect
 from analytics_plan_agent.sql.gate_l2 import analyze_grains
 from analytics_plan_agent.sql.gate_models import RawSqlDraft
 from analytics_plan_agent.sql.safety import build_raw_query, check_query_static
@@ -139,7 +141,8 @@ MAJOR_1_SIBLINGS = {
 def test_major1_column_unit_is_unclassifiable(
     catalog: SemanticCatalog, build: Build
 ) -> None:
-    assert rejection(build(MAJOR_1), catalog) == ("UNCLASSIFIABLE_GRAIN", "L4")
+    # Every truncation unit must be a string literal, so L1 already refuses it.
+    assert rejection(build(MAJOR_1), catalog) == ("NON_SELECT_STATEMENT", "L1")
 
 
 @BUILDS
@@ -231,7 +234,7 @@ def test_major2_alias_collision_siblings_rejected(
 
 
 def test_major2_l2_fails_closed_on_duplicate_alias(catalog: SemanticCatalog) -> None:
-    tree = sqlglot.parse_one(MAJOR_2, read="duckdb", into=exp.Select)
+    tree = sqlglot.parse_one(MAJOR_2, read="trino", into=exp.Select)
     with pytest.raises(AnalysisError) as err:
         analyze_grains(tree, catalog, [])
     assert err.value.rejection is not None
@@ -261,7 +264,7 @@ SELECT a.ch, a.n FROM a LIMIT 10"""
 def test_l2_fails_closed_on_any_unplanned_cte_join(catalog: SemanticCatalog) -> None:
     # L1 rejects the forward references first; L2 must not skip the join alone.
     assert rejection(raw(FORWARD_JOIN), catalog)[1] == "L1"
-    tree = sqlglot.parse_one(FORWARD_JOIN, read="duckdb", into=exp.Select)
+    tree = sqlglot.parse_one(FORWARD_JOIN, read="trino", into=exp.Select)
     with pytest.raises(AnalysisError) as err:
         analyze_grains(tree, catalog, [])
     assert err.value.rejection is not None
@@ -308,3 +311,27 @@ def test_list_returning_min_max_rejected_in_l1(
     assert rejection(raw(sql), catalog) == ("NON_SELECT_STATEMENT", "L1")
     plain = sql.replace(f"{fn}(f.amount_usd, 2)", f"{fn}(f.amount_usd)")
     assert check_query_static(raw(plain), catalog).output_columns == ["channel", "n"]
+
+
+PINNED = {
+    "major-1": MAJOR_1,
+    **MAJOR_1_SIBLINGS,
+    "major-2": MAJOR_2,
+    **MAJOR_2_SIBLINGS,
+    "forward-join": FORWARD_JOIN,
+    "minor-2": MINOR_2,
+}
+
+
+@pytest.mark.parametrize("dialect", list(SqlDialect))
+@pytest.mark.parametrize("sql", PINNED.values(), ids=list(PINNED))
+def test_every_repro_is_refused_by_l1_in_every_dialect(
+    catalog: SemanticCatalog, sql: str, dialect: SqlDialect
+) -> None:
+    target = replace(catalog, raw={**catalog.raw, "dialect": dialect.value})
+    query = raw(sql).model_copy(update={"dialect": dialect})
+    code, layer = rejection(query, target)
+    assert layer == "L1"
+    named = re.search(r"DATE_?TRUNC", sql) and '"' not in sql
+    if dialect is SqlDialect.HIVE and named:
+        assert code == "FORBIDDEN_FUNCTION"

@@ -1,19 +1,34 @@
 """Direct SQL gate checks. All decisions precede database access."""
 
 from datetime import date
+from decimal import Decimal
 from pathlib import Path
+from typing import Literal
 
 import pytest
 
 from analytics_plan_agent.domain.errors import AnalysisError
 from analytics_plan_agent.domain.models import CompiledQuery, SqlParameter
 from analytics_plan_agent.semantic.catalog import SemanticCatalog
-from analytics_plan_agent.sql.safety import check_query
+from analytics_plan_agent.sql import safety
+from analytics_plan_agent.sql.dialects import SqlDialect
+from analytics_plan_agent.sql.gate_models import (
+    GateMode,
+    RawSqlDraft,
+    StaticGateReport,
+)
+from analytics_plan_agent.sql.safety import build_raw_query, check_query_static
 
 
-@pytest.fixture(scope="module")
-def catalog() -> SemanticCatalog:
-    return SemanticCatalog.load(Path("configs/semantic.yaml"))
+def in_dialect(dialect: SqlDialect) -> SemanticCatalog:
+    loaded = SemanticCatalog.load(Path("configs/semantic.yaml"))
+    return SemanticCatalog({**loaded.raw, "dialect": dialect.value})
+
+
+@pytest.fixture(scope="module", params=list(SqlDialect))
+def catalog(request: pytest.FixtureRequest) -> SemanticCatalog:
+    """Every rule in this module holds in each supported dialect."""
+    return in_dialect(request.param)
 
 
 START = SqlParameter(kind="date", source="period", value=date(2025, 1, 1))
@@ -26,8 +41,17 @@ COUNT = f"SELECT COUNT(1) AS n {SCAN} LIMIT ?"
 GROUP = f"SELECT channel, COUNT(1) AS n {SCAN} GROUP BY channel HAVING COUNT(DISTINCT f.user_id) >= ? LIMIT ?"
 
 
-def candidate(sql: str, params: list[SqlParameter]) -> CompiledQuery:
+def candidate(
+    sql: str,
+    params: list[SqlParameter],
+    dialect: SqlDialect = SqlDialect.TRINO,
+    origin: Literal["compiled", "raw_sql"] = "compiled",
+) -> CompiledQuery:
+    if dialect is not SqlDialect.TRINO:
+        sql = sql.replace('"', "`")  # Double quotes delimit strings there.
     return CompiledQuery(
+        origin=origin,
+        dialect=dialect,
         sql_template=sql,
         params=[],
         referenced_tables=[],
@@ -36,6 +60,14 @@ def candidate(sql: str, params: list[SqlParameter]) -> CompiledQuery:
         semantic_version="1",
         query_fingerprint="",
     ).model_copy(update={"params": params})
+
+
+def check_query(query: CompiledQuery, catalog: SemanticCatalog) -> StaticGateReport:
+    """Gate the fixture SQL as a query written for the catalog's dialect."""
+    dialect = catalog.dialect
+    return safety.check_query(
+        candidate(query.sql_template, query.params, dialect), catalog
+    )
 
 
 @pytest.mark.parametrize(
@@ -347,8 +379,8 @@ def test_parenthesized_conjunction(catalog: SemanticCatalog) -> None:
 
 
 # Aggregated CTEs keyed on period_label (+ channel) over two fact tables.
-# DuckDB binds CTE columns case-insensitively and resolves a duplicate output
-# name to its first occurrence, so ambiguous names must never establish grain.
+# Warehouses bind CTE columns case-insensitively and may resolve a duplicate
+# output name to one occurrence, so ambiguous names must never establish grain.
 TXN = "FROM fact_transactions AS f WHERE f.txn_date >= ? AND f.txn_date < ?"
 SES = "FROM fact_sessions AS s WHERE s.session_date >= ? AND s.session_date < ?"
 TXN_HAVING = "HAVING COUNT(DISTINCT f.user_id) >= ?"
@@ -472,10 +504,424 @@ def test_grain_rejects_bad_group_positions(
 
 
 def test_grain_key_matching_is_case_insensitive(catalog: SemanticCatalog) -> None:
-    # DuckDB binds "Channel" and channel to the same key; so does the gate.
+    # Warehouses bind "Channel" and channel to the same key; so does the gate.
     sql = (
         _shadow_fact_join("")
         .replace("a.channel AS channel", 'a.channel AS "Channel"')
         .replace("ma.channel", 'ma."Channel"')
     )
     check_query(candidate(sql, TWO_SCANS + [LIMIT]), catalog)
+
+
+# --- Warehouse dialects ----------------------------------------------------
+
+RAW_SCAN = (
+    "FROM fact_transactions AS f WHERE f.txn_date >= DATE '2025-01-01' "
+    "AND f.txn_date < DATE '2025-02-01'"
+)
+HIVE_WEEK = "DATE_SUB(f.txn_date, PMOD(DATEDIFF(f.txn_date, '1970-01-05'), 7))"
+
+
+def grouped(key: str, metric: str = "COUNT(1)") -> str:
+    return (
+        f"SELECT {key} AS k, {metric} AS n {RAW_SCAN} GROUP BY 1 "
+        "HAVING COUNT(DISTINCT f.user_id) >= 20 LIMIT 10"
+    )
+
+
+def raw_verdict(sql: str, dialect: SqlDialect) -> tuple[str, str] | None:
+    try:
+        build_raw_query(RawSqlDraft(sql=sql), in_dialect(dialect))
+    except AnalysisError as err:
+        assert err.code == "SQL_SAFETY_REJECTED" and err.rejection is not None
+        return err.rejection.reason_code.value, err.rejection.layer.value
+    return None
+
+
+def test_raw_query_records_the_catalog_dialect(catalog: SemanticCatalog) -> None:
+    query = build_raw_query(RawSqlDraft(sql=grouped("f.channel")), catalog)
+    assert query.dialect is catalog.dialect
+
+
+def test_a_query_for_another_dialect_is_refused(catalog: SemanticCatalog) -> None:
+    query = candidate(COUNT, [START, END, LIMIT])
+    for other in {*SqlDialect, "duckdb"} - {catalog.dialect}:
+        with pytest.raises(AnalysisError) as exc:
+            safety.check_query(query.model_copy(update={"dialect": other}), catalog)
+        assert exc.value.details == "UNSUPPORTED_DIALECT"
+
+
+def test_a_duckdb_catalog_is_refused(catalog: SemanticCatalog) -> None:
+    legacy = SemanticCatalog({**catalog.raw, "dialect": "duckdb"})
+    query = candidate(COUNT, [START, END, LIMIT]).model_copy(
+        update={"dialect": "duckdb"}
+    )
+    with pytest.raises(AnalysisError) as exc:
+        safety.check_query(query, legacy)
+    assert exc.value.details == "UNSUPPORTED_DIALECT"
+
+
+@pytest.mark.parametrize("call", ["DATE_TRUNC", "date_trunc", "DATETRUNC"])
+def test_hive_refuses_date_trunc_by_name(call: str) -> None:
+    sql = grouped(f"{call}('month', f.txn_date)")
+    assert raw_verdict(sql, SqlDialect.HIVE) == ("FORBIDDEN_FUNCTION", "L1")
+
+
+@pytest.mark.parametrize("dialect", [SqlDialect.TRINO, SqlDialect.DATABRICKS])
+def test_date_trunc_is_admitted_where_it_exists(dialect: SqlDialect) -> None:
+    assert raw_verdict(grouped("DATE_TRUNC('month', f.txn_date)"), dialect) is None
+    # DATETRUNC is not a function of either warehouse.
+    assert raw_verdict(grouped("DATETRUNC('month', f.txn_date)"), dialect) == (
+        "NON_SELECT_STATEMENT",
+        "L1",
+    )
+
+
+HIVE_DATES = [
+    *(
+        f"TRUNC(f.txn_date, '{u}')"
+        for u in ("MM", "MONTH", "MON", "YY", "YEAR", "YYYY")
+    ),
+    "CAST(TRUNC(f.txn_date, 'MM') AS DATE)",
+    HIVE_WEEK,
+    f"CAST({HIVE_WEEK} AS DATE)",
+    "DATE_SUB(f.txn_date, 7)",
+    "DATEDIFF(f.txn_date, '1970-01-05')",
+    "PMOD(DATEDIFF(f.txn_date, '1970-01-05'), 7)",
+]
+
+
+@pytest.mark.parametrize("key", HIVE_DATES)
+def test_hive_date_functions_are_admitted_only_in_hive(key: str) -> None:
+    assert raw_verdict(grouped(key), SqlDialect.HIVE) is None
+    for other in (SqlDialect.TRINO, SqlDialect.DATABRICKS):
+        verdict = raw_verdict(grouped(key), other)
+        assert verdict == ("NON_SELECT_STATEMENT", "L1"), other
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        "TRUNC(f.txn_date, f.channel)",
+        "TRUNC(f.txn_date, MM)",
+        "TRUNC(f.txn_date, `MM`)",
+        "TRUNC(f.txn_date, CASE WHEN f.channel = 'a' THEN 'MM' ELSE 'YY' END)",
+        "TRUNC(f.txn_date, UPPER('mm'))",
+        "TRUNC(f.txn_date, 'Q')",
+        "TRUNC(f.txn_date, 'M' 'M')",
+        "TRUNC(f.txn_date)",
+        "TRUNC(f.txn_date, 'MM', 'YY')",
+        "TRUNC(f.amount_usd, 1)",
+        "DATE_SUB(f.txn_date)",
+        "DATE_SUB(f.txn_date, 1, 2)",
+        "DATE_ADD(f.txn_date, 7)",
+        "DATEDIFF(f.txn_date)",
+        "PMOD(1)",
+    ],
+)
+def test_hive_date_functions_reject_other_arguments(key: str) -> None:
+    verdict = raw_verdict(grouped(key), SqlDialect.HIVE)
+    assert verdict is not None and verdict[1] == "L1"
+
+
+@pytest.mark.parametrize(
+    "ratio",
+    [
+        "COUNT(DISTINCT f.txn_id) / COUNT(1)",
+        "SUM(CASE WHEN f.status = 'approved' THEN 1 ELSE 0 END) / COUNT(1)",
+        "COUNT(DISTINCT f.txn_id) / NULLIF(COUNT(1), 0)",
+        "(COUNT(1) + 1) / (COUNT(1) - 1)",
+        "COUNT(1) + 1 / 2",
+        "CAST(COUNT(DISTINCT f.txn_id) / COUNT(1) AS DOUBLE)",
+        "CAST(COUNT(1) AS DECIMAL) / COUNT(1)",
+        "ROUND(COUNT(1) / COUNT(1), 2)",
+    ],
+)
+def test_trino_refuses_integer_division(ratio: str) -> None:
+    sql = grouped("f.channel", ratio)
+    assert raw_verdict(sql, SqlDialect.TRINO) == ("IMPLICIT_INTEGER_DIVISION", "L2")
+    # Hive and Databricks return a fraction for the same expression.
+    for other in (SqlDialect.HIVE, SqlDialect.DATABRICKS):
+        assert raw_verdict(sql, other) is None
+
+
+@pytest.mark.parametrize(
+    "ratio",
+    [
+        "CAST(COUNT(1) AS DOUBLE) / COUNT(1)",
+        "COUNT(1) / NULLIF(CAST(COUNT(1) AS DOUBLE), 0)",
+        "SUM(f.amount_usd) / COUNT(1)",
+        "COALESCE(SUM(f.amount_usd), 0) / COUNT(1)",
+        "1.0 * COUNT(1) / COUNT(1)",
+        "AVG(f.amount_usd) / COUNT(1)",
+        "SUM(CASE WHEN f.status = 'approved' THEN f.amount_usd ELSE 0 END) / COUNT(1)",
+        "IF(COUNT(1) > 1, SUM(f.amount_usd), 0) / COUNT(1)",
+        "TRY_CAST(COUNT(1) AS DOUBLE) / COUNT(1)",
+    ],
+)
+def test_trino_admits_division_with_a_fractional_operand(ratio: str) -> None:
+    assert raw_verdict(grouped("f.channel", ratio), SqlDialect.TRINO) is None
+
+
+@pytest.mark.parametrize(
+    ("numerator", "accepted"),
+    [("a.n", False), ("a.v", True), ("CAST(a.n AS DOUBLE)", True)],
+)
+def test_trino_division_follows_cte_columns(numerator: str, accepted: bool) -> None:
+    body = grouped("f.channel", "COUNT(1)").replace(" LIMIT 10", "")
+    body = body.replace("COUNT(1) AS n", "COUNT(1) AS n, SUM(f.amount_usd) AS v")
+    sql = (
+        f"WITH a AS ({body}), b AS (SELECT a.k, a.n, a.v FROM a) "
+        f"SELECT a.k, {numerator} / a.n AS r FROM b AS a LIMIT 10"
+    )
+    verdict = raw_verdict(sql, SqlDialect.TRINO)
+    assert verdict == (None if accepted else ("IMPLICIT_INTEGER_DIVISION", "L2"))
+
+
+@pytest.mark.parametrize(
+    "unnamed",
+    ["CAST(n AS DOUBLE)", "TRY_CAST(n AS DOUBLE)"],
+)
+def test_trino_unaliased_cast_does_not_retype_a_cte_column(unnamed: str) -> None:
+    sql = (
+        f"WITH a AS (SELECT 1 AS n), b AS (SELECT n, {unnamed} FROM a) "
+        "SELECT n / 2 FROM b LIMIT 1"
+    )
+    assert raw_verdict(sql, SqlDialect.TRINO) == ("IMPLICIT_INTEGER_DIVISION", "L2")
+
+
+@pytest.mark.parametrize("dialect", list(SqlDialect))
+@pytest.mark.parametrize(
+    "call",
+    [
+        "reflect('java.lang.Runtime', 'exit')",
+        "reflect2(f.channel, 'length')",
+        "java_method('java.lang.Runtime', 'exit')",
+        "RAND()",
+        "RANDOM()",
+        "UUID()",
+        "APPROX_DISTINCT(f.channel)",
+        "APPROX_COUNT_DISTINCT(f.channel)",
+    ],
+)
+def test_side_effecting_and_inexact_functions_are_refused(
+    dialect: SqlDialect, call: str
+) -> None:
+    assert raw_verdict(grouped("f.channel", f"MAX({call})"), dialect) == (
+        "FORBIDDEN_FUNCTION",
+        "L1",
+    )
+
+
+FOREIGN_STATEMENTS = {
+    "transform": f"SELECT TRANSFORM(f.channel) USING 'cat' AS k {RAW_SCAN} LIMIT 10",
+    "table-function": "SELECT COUNT(1) AS n FROM TABLE(scan_all('x')) AS f LIMIT 1",
+    "lateral-view": grouped("f.channel").replace(
+        "FROM fact_transactions AS f",
+        "FROM fact_transactions AS f LATERAL VIEW explode(f.channel) t AS c",
+    ),
+    "with-session": "WITH SESSION query_max_run_time = '1h' " + grouped("f.channel"),
+    "tablesample": grouped("f.channel").replace(
+        "FROM fact_transactions AS f",
+        "FROM fact_transactions AS f TABLESAMPLE BERNOULLI (10)",
+    ),
+    "three-part-name": grouped("f.channel").replace(
+        "FROM fact_transactions", "FROM main.payments.fact_transactions"
+    ),
+    "time-travel": grouped("f.channel").replace(
+        "FROM fact_transactions AS f", "FROM fact_transactions VERSION AS OF 1 AS f"
+    ),
+    "json-path": grouped("f.channel:secret"),
+    "cluster-by": grouped("f.channel").replace(" LIMIT", " CLUSTER BY k LIMIT"),
+    "limit-offset": grouped("f.channel").replace("LIMIT 10", "LIMIT 5, 10"),
+    "fetch-ties": grouped("f.channel").replace(
+        "LIMIT 10", "FETCH FIRST 10 ROWS WITH TIES"
+    ),
+    "explain-analyze": "EXPLAIN ANALYZE SELECT 1 AS n LIMIT 1",
+    "alter-execute": "ALTER TABLE t EXECUTE optimize",
+    "comment": "COMMENT ON TABLE t IS 'x'",
+    "truncate": "TRUNCATE TABLE t",
+    "refresh": "REFRESH MATERIALIZED VIEW v",
+    "set-session": "SET SESSION AUTHORIZATION admin",
+    "set": "SET x = 1",
+    "use": "USE other",
+    "call": "CALL system.sync()",
+    "add-jar": "ADD JAR 'x.jar'",
+    "delete-file": "DELETE FILE 'x'",
+    "grant": "GRANT SELECT ON t TO u",
+}
+
+
+@pytest.mark.parametrize("dialect", list(SqlDialect))
+@pytest.mark.parametrize("name", list(FOREIGN_STATEMENTS))
+def test_dialect_specific_statements_are_refused(
+    dialect: SqlDialect, name: str
+) -> None:
+    verdict = raw_verdict(FOREIGN_STATEMENTS[name], dialect)
+    assert verdict is not None and verdict[1] == "L1"
+    if name == "transform":
+        assert verdict[0] == "FORBIDDEN_FUNCTION"
+
+
+@pytest.mark.parametrize("dialect", list(SqlDialect))
+def test_casts_are_spelled_cast(dialect: SqlDialect) -> None:
+    """Trino and Hive have no ``::``, which SQLGlot parses in every dialect."""
+    verdict = raw_verdict(grouped("f.channel::VARCHAR"), dialect)
+    assert verdict == ("NON_SELECT_STATEMENT", "L1")
+
+
+def test_try_cast_is_admitted_only_where_it_exists() -> None:
+    sql = grouped("TRY_CAST(f.channel AS DATE)")
+    assert raw_verdict(sql, SqlDialect.TRINO) is None
+    assert raw_verdict(sql, SqlDialect.DATABRICKS) is None
+    assert raw_verdict(sql, SqlDialect.HIVE) == ("NON_SELECT_STATEMENT", "L1")
+
+
+CONTROL = (
+    "WITH raw_buckets AS (SELECT f.channel AS d1, COUNT(1) AS grp_rows "
+    "FROM fact_transactions AS f WHERE f.txn_date >= ? AND f.txn_date < ? GROUP BY 1), "
+    "audit AS (SELECT COUNT(1) AS distinct_keys FROM raw_buckets) "
+    "SELECT distinct_keys FROM audit LIMIT ?"
+)
+ONE = SqlParameter(kind="integer", source="limit", value=1)
+
+
+def control(sql: str, catalog: SemanticCatalog, *params: SqlParameter) -> CompiledQuery:
+    return candidate(sql, list(params) or [START, END, ONE], catalog.dialect)
+
+
+def test_internal_control_may_count_unsuppressed_groups(
+    catalog: SemanticCatalog,
+) -> None:
+    query = control(CONTROL, catalog)
+    report = check_query_static(query, catalog, mode=GateMode.INTERNAL_CONTROL)
+    assert report.mode is GateMode.INTERNAL_CONTROL
+    # The same text is refused on every path a caller can reach.
+    with pytest.raises(AnalysisError) as exc:
+        safety.check_query(query, catalog)
+    assert exc.value.details == "MISSING_MIN_GROUP_HAVING"
+
+
+def test_internal_control_never_covers_raw_sql(catalog: SemanticCatalog) -> None:
+    sql = CONTROL.replace("?", "DATE '2025-01-01'", 1)
+    sql = sql.replace("?", "DATE '2025-02-01'", 1).replace("?", "1")
+    with pytest.raises(AnalysisError) as exc:
+        build_raw_query(RawSqlDraft(sql=sql), catalog)
+    assert exc.value.details == "MISSING_MIN_GROUP_HAVING"
+    query = candidate(sql, [], catalog.dialect, "raw_sql")
+    with pytest.raises(AnalysisError) as exc:
+        check_query_static(query, catalog, mode=GateMode.INTERNAL_CONTROL)
+    assert exc.value.details == "NON_SELECT_STATEMENT"
+
+
+NOT_A_COUNT = "NON_SELECT_STATEMENT"
+AUDIT = "SELECT COUNT(1) AS distinct_keys FROM raw_buckets"
+
+
+@pytest.mark.parametrize(
+    ("old", "new", "detail"),
+    [
+        # The outer SELECT may show one scalar count and nothing else.
+        (
+            "SELECT distinct_keys FROM audit",
+            "SELECT d1 FROM raw_buckets",
+            NOT_A_COUNT,
+        ),
+        (
+            "SELECT distinct_keys FROM audit",
+            "SELECT grp_rows FROM raw_buckets",
+            NOT_A_COUNT,
+        ),
+        (AUDIT, "SELECT d1 AS distinct_keys FROM raw_buckets", NOT_A_COUNT),
+        (AUDIT, f"{AUDIT} GROUP BY d1", NOT_A_COUNT),
+        (AUDIT, f"{AUDIT} WHERE d1 = 'x'", NOT_A_COUNT),
+        ("raw_buckets", "buckets", NOT_A_COUNT),
+        ("audit", "other", NOT_A_COUNT),
+        ("COUNT(1) AS grp_rows", "SUM(f.amount_usd) AS grp_rows", NOT_A_COUNT),
+        (" GROUP BY 1)", ")", NOT_A_COUNT),
+        ("f.channel AS d1", "LOWER(f.channel) AS d1", NOT_A_COUNT),
+        # Every other L1 rule still applies inside raw_buckets.
+        (" AND f.txn_date < ?", " AND f.channel = ?", "MISSING_DATE_BOUND"),
+        ("f.channel AS d1", "f.user_id AS d1", "PII_COLUMN_EXPOSED"),
+        ("COUNT(1) AS grp_rows", "COUNT(*) AS grp_rows", "WILDCARD_FORBIDDEN"),
+        ("fact_transactions AS f", "unlisted AS f", "UNAPPROVED_RELATION"),
+    ],
+)
+def test_internal_control_exempts_one_exact_shape(
+    catalog: SemanticCatalog, old: str, new: str, detail: str
+) -> None:
+    assert old in CONTROL
+    query = control(CONTROL.replace(old, new), catalog)
+    with pytest.raises(AnalysisError) as exc:
+        check_query_static(query, catalog, mode=GateMode.INTERNAL_CONTROL)
+    assert exc.value.details == detail
+
+
+def test_internal_control_returns_one_row(catalog: SemanticCatalog) -> None:
+    query = control(CONTROL, catalog, START, END, LIMIT)
+    with pytest.raises(AnalysisError) as exc:
+        check_query_static(query, catalog, mode=GateMode.INTERNAL_CONTROL)
+    assert exc.value.details == "LIMIT_VIOLATION"
+
+
+@pytest.mark.parametrize("dialect", [SqlDialect.HIVE, SqlDialect.DATABRICKS])
+@pytest.mark.parametrize(
+    "sql",
+    [
+        grouped('DATE_TRUNC("month", f.txn_date)'),
+        grouped('TRUNC(f.txn_date, "MM")'),
+        grouped("f.channel").replace("WHERE ", 'WHERE f.region <> "user_id" AND '),
+    ],
+    ids=["date-trunc-unit", "trunc-unit", "filter-value"],
+)
+def test_double_quotes_are_refused_where_a_setting_decides_their_meaning(
+    sql: str, dialect: SqlDialect
+) -> None:
+    """Hive and Databricks read "x" as a string or a column, by configuration."""
+    verdict = raw_verdict(sql, dialect)
+    assert verdict is not None and verdict[1] == "L1"
+
+
+@pytest.mark.parametrize(
+    ("ratio", "accepted"),
+    [
+        ("ROUND(CAST(COUNT(1) AS DOUBLE)) / 2", True),
+        ("ROUND(CAST(COUNT(1) AS DOUBLE), 0) / 2", True),
+        ("ROUND(AVG(CASE WHEN f.channel = 'POS' THEN 1 ELSE 0 END)) / 2", True),
+        ("ROUND(COUNT(1) / 2e0) / 2", True),
+        ("ROUND(SUM(f.amount_usd), 1) / 2", True),
+        # ROUND(DECIMAL) without a scale is a DECIMAL(p, 0), which truncates.
+        ("ROUND(SUM(f.amount_usd)) / 2", False),
+        ("ROUND(SUM(f.amount_usd) / 2) / 2", False),
+        ("ROUND(COUNT(1)) / 2", False),
+    ],
+)
+def test_trino_division_after_rounding(ratio: str, accepted: bool) -> None:
+    verdict = raw_verdict(grouped("f.channel", ratio), SqlDialect.TRINO)
+    refused = ("IMPLICIT_INTEGER_DIVISION", "L2")
+    assert verdict == (None if accepted else refused)
+
+
+@pytest.mark.parametrize(
+    ("param", "accepted"),
+    [
+        (SqlParameter(kind="decimal", source="filter", value=Decimal("1.25")), True),
+        # A DECIMAL(p, 0) truncates like an integer does.
+        (SqlParameter(kind="decimal", source="filter", value=Decimal(2)), False),
+        (SqlParameter(kind="decimal", source="filter", value=Decimal("1E+2")), False),
+        (SqlParameter(kind="integer", source="filter", value=2), False),
+        (USER, False),
+    ],
+)
+def test_trino_division_by_a_parameter(param: SqlParameter, accepted: bool) -> None:
+    """A bound number divides as the equal literal does."""
+    sql = grouped("f.channel").replace(" LIMIT", " AND COUNT(1) / ? > 1 LIMIT")
+    assert sql.count("?") == 1
+    draft = RawSqlDraft(sql=sql, params=[param])
+    catalog = in_dialect(SqlDialect.TRINO)
+    if accepted:
+        build_raw_query(draft, catalog)
+        return
+    with pytest.raises(AnalysisError) as refused:
+        build_raw_query(draft, catalog)
+    assert refused.value.details == "IMPLICIT_INTEGER_DIVISION"

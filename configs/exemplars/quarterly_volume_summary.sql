@@ -4,6 +4,7 @@
 -- @metrics: gross_volume, transactions, unique_users, avg_order_value
 -- @dimensions:
 -- @tables: fact_transactions
+-- @dialects: trino, hive, databricks
 -- @notes: Counts distinct transactions and users over the quarter.
 -- ---
 SELECT COALESCE(SUM(f.amount_usd), 0) AS gross_volume,
