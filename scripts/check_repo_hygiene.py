@@ -52,8 +52,6 @@ WAREHOUSE_ENDPOINT = re.compile(
 FORBIDDEN_SUFFIXES = {
     f".{_DUCK}",
     ".db",
-    ".sqlite",
-    f".{_SQLITE}",
     ".parquet",
     ".csv",
     ".pyc",
@@ -62,7 +60,7 @@ FORBIDDEN_SUFFIXES = {
 
 
 def forbidden_python(source: bytes) -> bool:
-    """Find banned imports and transpile calls that a text scan can miss."""
+    """Find banned imports and transpile references that a text scan can miss."""
     try:
         nodes = list(ast.walk(ast.parse(source)))
     except (SyntaxError, ValueError):
@@ -86,11 +84,10 @@ def forbidden_python(source: bytes) -> bool:
     ):
         return True
     return any(
-        isinstance(node, ast.Call)
-        and isinstance(node.func, ast.Attribute)
-        and node.func.attr == "transpile"
-        and isinstance(node.func.value, ast.Name)
-        and node.func.value.id in sqlglot_names
+        isinstance(node, ast.Attribute)
+        and node.attr == "transpile"
+        and isinstance(node.value, ast.Name)
+        and node.value.id in sqlglot_names
         for node in nodes
     )
 
@@ -114,6 +111,7 @@ def main() -> int:
             )
             or path.name in {"task-graph.json"}
             or any(suffix.lower() in FORBIDDEN_SUFFIXES for suffix in path.suffixes)
+            or ".sqlite" in path.name.lower()  # *.sqlite*, sidecar files included
         ):
             failures.append(str(path))
             continue

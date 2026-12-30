@@ -111,6 +111,22 @@ def test_forbidden_extension_is_flagged(tmp_path: Path, suffix: str) -> None:
     assert_rejected(tmp_path, f"sample{suffix}", "Synthetic.\n")
 
 
+@needs_git
+@pytest.mark.parametrize(
+    "name",
+    [
+        "sample.sqlite-wal",
+        "sample.sqlite-shm",
+        f"sample.{SQLITE}-journal",
+        "sample.SQLite-WAL",
+        "sample.sqlite.bak",
+        ".sqlite-wal",
+    ],
+)
+def test_any_sqlite_extension_is_flagged(tmp_path: Path, name: str) -> None:
+    assert_rejected(tmp_path, name, "")
+
+
 def wide(name: str) -> str:
     """Full-width spelling: Python reads it as `name`, a byte scan does not."""
     return "".join(chr(ord(char) + 0xFEE0) for char in name)
@@ -151,6 +167,8 @@ def test_forbidden_import_is_flagged(tmp_path: Path, source: str) -> None:
         'from sqlglot import transpile\ntranspile("select 1")\n',
         'from sqlglot import transpile as convert\nconvert("select 1")\n',
         'from sqlglot import *\ntranspile("select 1")\n',
+        'import sqlglot\nconvert = sqlglot.transpile\nconvert("select 1")\n',
+        'import sqlglot as sg\nrun(sg.transpile, "select 1")\n',
     ],
 )
 def test_sqlglot_transpile_is_flagged(tmp_path: Path, source: str) -> None:
