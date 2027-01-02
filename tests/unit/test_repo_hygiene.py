@@ -246,6 +246,45 @@ def test_duplicate_dialect_helper_is_flagged(tmp_path: Path, source: str) -> Non
 
 
 @needs_git
+@pytest.mark.parametrize(
+    "swap",
+    [
+        "dict(catalog.raw, dialect=dialect.value)",
+        "dict(**catalog.raw, dialect=dialect.value)",
+        'dict(catalog.raw, **{"dialect": dialect.value})',
+        'catalog.raw | {"dialect": dialect.value}',
+        "catalog.raw | dict(dialect=dialect.value)",
+    ],
+)
+def test_equivalent_dialect_swap_is_flagged(tmp_path: Path, swap: str) -> None:
+    source = (
+        f"def retarget(catalog, dialect):\n    return replace(catalog, raw={swap})\n"
+    )
+    assert_rejected(tmp_path, "tests/unit/test_module.py", source)
+
+
+@needs_git
+@pytest.mark.parametrize(
+    "body",
+    [
+        f"target = replace(catalog, raw={SWAP})\n    return target",
+        f"target: Any = SemanticCatalog({SWAP})\n    return target",
+        f"raw = {SWAP}\n    return replace(catalog, raw=raw)",
+        f"raw = {SWAP}\n    target = SemanticCatalog(raw)\n    return target",
+        (
+            'raw = dict(catalog.raw)\n    raw["dialect"] = dialect.value\n'
+            "    return dataclasses.replace(catalog, raw=raw)"
+        ),
+    ],
+)
+def test_dialect_swap_returned_through_a_local_is_flagged(
+    tmp_path: Path, body: str
+) -> None:
+    source = f"def retarget(catalog, dialect):\n    {body}\n"
+    assert_rejected(tmp_path, "tests/unit/test_module.py", source)
+
+
+@needs_git
 def test_shared_dialect_helper_and_its_uses_pass(tmp_path: Path) -> None:
     result = hygiene(
         tmp_path,
@@ -260,6 +299,16 @@ def test_shared_dialect_helper_and_its_uses_pass(tmp_path: Path) -> None:
                 f"    target = replace(catalog, raw={SWAP})\n"
                 "def tables(catalog) -> SemanticCatalog:\n"
                 '    return replace(catalog, raw={**catalog.raw, "tables": {}})\n'
+                "def limited(catalog, policies):\n"
+                "    target = replace(catalog, raw=dict(catalog.raw, policies=policies))\n"
+                "    return target\n"
+                "def verdict(catalog, dialect, sql):\n"
+                f"    target = replace(catalog, raw={SWAP})\n"
+                "    outcome = rejection(sql, target)\n"
+                "    return outcome or rejection(sql.lower(), target)\n"
+                "def draft(dialect):\n"
+                "    options = dict(dialect=dialect.value)\n"
+                "    return options\n"
             ),
         },
     )
