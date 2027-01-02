@@ -4,6 +4,7 @@ from dataclasses import replace
 from datetime import date
 
 import pytest
+from dialects import in_dialect
 
 from analytics_plan_agent.domain.errors import AnalysisError
 from analytics_plan_agent.domain.models import SqlParameter
@@ -40,10 +41,6 @@ def paired(left: str, right: str | None = None, join: str = "INNER") -> str:
         f"WITH a AS ({left}), b AS ({right or left}) SELECT a.k, b.n FROM a "
         f"{join} JOIN b ON (b.k = a.k)"
     )
-
-
-def in_dialect(catalog: SemanticCatalog, dialect: SqlDialect) -> SemanticCatalog:
-    return replace(catalog, raw={**catalog.raw, "dialect": dialect.value})
 
 
 @pytest.mark.parametrize("dialect", list(SqlDialect))

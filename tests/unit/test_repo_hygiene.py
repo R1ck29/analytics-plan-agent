@@ -14,6 +14,7 @@ needs_git = pytest.mark.skipif(shutil.which("git") is None, reason="git is requi
 def hygiene(tmp_path: Path, files: dict[str, str]) -> subprocess.CompletedProcess[str]:
     subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
     for name, text in files.items():
+        (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
         (tmp_path / name).write_text(text, encoding="utf-8")
     subprocess.run(["git", "add", "."], cwd=tmp_path, check=True)
     return subprocess.run(
@@ -212,6 +213,102 @@ def test_permitted_lookalikes_pass(tmp_path: Path) -> None:
                 "from .executor import run\n"
                 "from package.execution.executor import Executor\n"
                 'sqlglot.parse_one("select 1")\n'
+            ),
+        },
+    )
+    assert (result.returncode, result.stdout.strip()) == (
+        0,
+        "Repository hygiene passed.",
+    )
+
+
+SWAP = '{**catalog.raw, "dialect": dialect.value}'
+HELPER = f"def in_dialect(catalog, dialect):\n    return replace(catalog, raw={SWAP})\n"
+
+
+@needs_git
+@pytest.mark.parametrize(
+    "source",
+    [
+        HELPER,
+        HELPER.replace("in_dialect", "_in_dialect"),
+        HELPER.replace("in_dialect", "retarget"),
+        "def in_dialect(catalog, dialect):\n    return swap(catalog, dialect)\n",
+        f"def retarget(catalog, dialect):\n    return SemanticCatalog({SWAP})\n",
+        (
+            "def retarget(catalog, dialect) -> SemanticCatalog:\n"
+            f"    target = SemanticCatalog({SWAP})\n    return target\n"
+        ),
+    ],
+)
+def test_duplicate_dialect_helper_is_flagged(tmp_path: Path, source: str) -> None:
+    assert_rejected(tmp_path, "tests/unit/test_module.py", source)
+
+
+@needs_git
+@pytest.mark.parametrize(
+    "swap",
+    [
+        "dict(catalog.raw, dialect=dialect.value)",
+        "dict(**catalog.raw, dialect=dialect.value)",
+        'dict(catalog.raw, **{"dialect": dialect.value})',
+        'catalog.raw | {"dialect": dialect.value}',
+        "catalog.raw | dict(dialect=dialect.value)",
+    ],
+)
+def test_equivalent_dialect_swap_is_flagged(tmp_path: Path, swap: str) -> None:
+    source = (
+        f"def retarget(catalog, dialect):\n    return replace(catalog, raw={swap})\n"
+    )
+    assert_rejected(tmp_path, "tests/unit/test_module.py", source)
+
+
+@needs_git
+@pytest.mark.parametrize(
+    "body",
+    [
+        f"target = replace(catalog, raw={SWAP})\n    return target",
+        f"target: Any = SemanticCatalog({SWAP})\n    return target",
+        f"raw = {SWAP}\n    return replace(catalog, raw=raw)",
+        f"raw = {SWAP}\n    target = SemanticCatalog(raw)\n    return target",
+        (
+            'raw = dict(catalog.raw)\n    raw["dialect"] = dialect.value\n'
+            "    return dataclasses.replace(catalog, raw=raw)"
+        ),
+    ],
+)
+def test_dialect_swap_returned_through_a_local_is_flagged(
+    tmp_path: Path, body: str
+) -> None:
+    source = f"def retarget(catalog, dialect):\n    {body}\n"
+    assert_rejected(tmp_path, "tests/unit/test_module.py", source)
+
+
+@needs_git
+def test_shared_dialect_helper_and_its_uses_pass(tmp_path: Path) -> None:
+    result = hygiene(
+        tmp_path,
+        {
+            "tests/dialects.py": HELPER,
+            "tests/test_module.py": (
+                "from dialects import in_dialect\n"
+                "@pytest.fixture(params=list(SqlDialect))\n"
+                "def target(request, catalog) -> SemanticCatalog:\n"
+                "    return in_dialect(catalog, request.param)\n"
+                "def test_inline(catalog, dialect) -> None:\n"
+                f"    target = replace(catalog, raw={SWAP})\n"
+                "def tables(catalog) -> SemanticCatalog:\n"
+                '    return replace(catalog, raw={**catalog.raw, "tables": {}})\n'
+                "def limited(catalog, policies):\n"
+                "    target = replace(catalog, raw=dict(catalog.raw, policies=policies))\n"
+                "    return target\n"
+                "def verdict(catalog, dialect, sql):\n"
+                f"    target = replace(catalog, raw={SWAP})\n"
+                "    outcome = rejection(sql, target)\n"
+                "    return outcome or rejection(sql.lower(), target)\n"
+                "def draft(dialect):\n"
+                "    options = dict(dialect=dialect.value)\n"
+                "    return options\n"
             ),
         },
     )
