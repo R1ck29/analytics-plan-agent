@@ -4,7 +4,6 @@ import copy
 import json
 from collections.abc import Iterator
 from contextlib import contextmanager
-from dataclasses import replace
 from datetime import date
 from pathlib import Path
 from time import monotonic
@@ -13,6 +12,7 @@ from unittest.mock import MagicMock
 
 import pytest
 import sqlglot
+from dialects import in_dialect
 from recorded import Session, warehouse
 from sqlglot import exp
 
@@ -554,10 +554,6 @@ def test_unexpected_grain_analysis_error_is_denied_by_default(
     assert err.value.rejection and err.value.rejection.layer == "L4"
 
 
-def _in_dialect(catalog: SemanticCatalog, dialect: SqlDialect) -> SemanticCatalog:
-    return replace(catalog, raw={**catalog.raw, "dialect": dialect.value})
-
-
 class _Warehouse(PlanOnlyExecutor):
     """Answers guard calls from a script and records the SQL it was sent."""
 
@@ -608,7 +604,7 @@ GRAIN = [("month", "DATE"), ("channel", "STRING")]
 def test_guard_probes_a_hive_warehouse(
     catalog: SemanticCatalog, probes: list[tuple[int, ...]], reason: str | None
 ) -> None:
-    hive = _in_dialect(catalog, SqlDialect.HIVE)
+    hive = in_dialect(catalog, SqlDialect.HIVE)
     store = ExemplarStore.load(resource("configs/exemplars"), hive)
     (sql,) = [e.sql for e in store.exemplars if e.metadata.id == HIVE_EXEMPLAR]
     counts = [("transactions", "BIGINT"), ("sessions", "BIGINT")]
@@ -652,7 +648,7 @@ HIVE_EXEMPLAR = "monthly_channel_conversion_hive"
 def test_probes_keep_dialect_predicates(
     catalog: SemanticCatalog, dialect: SqlDialect, predicate: str
 ) -> None:
-    target = _in_dialect(catalog, dialect)
+    target = in_dialect(catalog, dialect)
     sql = (
         "SELECT d.merchant_tier, COUNT(1) AS n FROM fact_transactions AS f LEFT JOIN "
         "dim_merchants AS d ON f.merchant_id = d.merchant_id WHERE f.txn_date >= "
@@ -686,7 +682,7 @@ def test_probes_keep_dialect_predicates(
 def test_guard_refuses_an_executor_for_another_dialect(
     catalog: SemanticCatalog,
 ) -> None:
-    hive = _in_dialect(catalog, SqlDialect.HIVE)
+    hive = in_dialect(catalog, SqlDialect.HIVE)
     warehouse = _Warehouse(hive, [], [])
     report = check_query_runtime(_raw(RAW_JOIN, catalog), catalog, warehouse)
     assert report.rejection is not None
@@ -781,7 +777,7 @@ def test_a_trino_boundary_runs_only_trino(
         pass
     verifier = FixtureAttestationVerifier()
     foreign = FixtureWarehouseExecutor(
-        _in_dialect(catalog, dialect),
+        in_dialect(catalog, dialect),
         executor.recordings,
         boundary=verifier.attest(catalog),
         attestation_verifier=verifier,

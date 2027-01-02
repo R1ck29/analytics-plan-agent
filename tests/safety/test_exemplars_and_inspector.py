@@ -1,11 +1,11 @@
 """Exemplars are gate-validated at load; inspection returns only k-anonymous aggregates."""
 
 import shutil
-from dataclasses import replace
 from datetime import date
 from pathlib import Path
 
 import pytest
+from dialects import in_dialect
 from recorded import Session, warehouse
 
 from analytics_plan_agent.config import resource
@@ -49,15 +49,11 @@ def test_checked_in_exemplars_pass_every_layer_and_execute(
         assert 0 < len(rows) <= catalog.raw["policies"]["max_result_rows"]
 
 
-def _in_dialect(catalog: SemanticCatalog, dialect: SqlDialect) -> SemanticCatalog:
-    return replace(catalog, raw={**catalog.raw, "dialect": dialect.value})
-
-
 @pytest.mark.parametrize("dialect", list(SqlDialect))
 def test_each_dialect_loads_its_own_five_exemplars(
     catalog: SemanticCatalog, dialect: SqlDialect
 ) -> None:
-    store = ExemplarStore.load(EXEMPLARS, _in_dialect(catalog, dialect))
+    store = ExemplarStore.load(EXEMPLARS, in_dialect(catalog, dialect))
     suffix = "_hive" if dialect is SqlDialect.HIVE else ""
     assert {e.metadata.id for e in store.exemplars} == {
         "category_breakdown_dim_join",
@@ -79,7 +75,7 @@ def test_an_exemplar_declared_for_the_wrong_dialect_fails_closed(
     assert declared in text
     (tmp_path / name).write_text(text.replace(declared, "-- @dialects: hive"))
     with pytest.raises(AnalysisError) as err:
-        ExemplarStore.load(tmp_path, _in_dialect(catalog, SqlDialect.HIVE))
+        ExemplarStore.load(tmp_path, in_dialect(catalog, SqlDialect.HIVE))
     assert err.value.code == "EXEMPLAR_INVALID"
     assert "SQL_SAFETY_REJECTED" in str(err.value.__cause__)
 
@@ -456,7 +452,7 @@ def test_inspector_refuses_a_warehouse_of_another_dialect(
     catalog: SemanticCatalog,
 ) -> None:
     hive = WarehouseDataInspector(
-        session, fixture_metadata, _in_dialect(catalog, SqlDialect.HIVE)
+        session, fixture_metadata, in_dialect(catalog, SqlDialect.HIVE)
     )
     with pytest.raises(AnalysisError, match="SCHEMA_MISMATCH"):
         hive.describe_schema()
@@ -499,7 +495,7 @@ def test_date_buckets_use_functions_of_the_dialect(
     dialect: SqlDialect,
     unit: str,
 ) -> None:
-    target = _in_dialect(catalog, dialect)
+    target = in_dialect(catalog, dialect)
     executor = Session(target)
     probed: list[str] = []
 

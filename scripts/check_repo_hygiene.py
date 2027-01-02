@@ -94,6 +94,99 @@ def forbidden_python(source: bytes) -> bool:
     )
 
 
+# The one place where tests retarget a catalog to another dialect.
+DIALECT_HELPER = PurePosixPath("tests/dialects.py")
+
+
+# Calls whose result carries the mappings they are given.
+CARRIERS = {"dict", "copy", "deepcopy", "replace", "SemanticCatalog"}
+DIALECT_SWAP = {".raw", "dialect"}
+
+
+def _merged_keys(node: ast.AST, known: dict[str, set[str]]) -> set[str]:
+    """Keys merged into a mapping or catalog, with ``.raw`` for a catalog's own.
+
+    ``known`` holds the keys already traced to local names.
+    """
+    match node:
+        case ast.Name(id=name):
+            return known.get(name, set())
+        case ast.Attribute(attr="raw"):
+            return {".raw"}
+        case ast.Dict(keys=keys, values=values):
+            named = {str(key.value) for key in keys if isinstance(key, ast.Constant)}
+            parts = [value for key, value in zip(keys, values) if key is None]
+        case ast.BinOp(left=left, op=ast.BitOr(), right=right):
+            named, parts = set(), [left, right]
+        case ast.Call(func=ast.Name(id=name) | ast.Attribute(attr=name)) if (
+            name in CARRIERS
+        ):
+            named = {item.arg for item in node.keywords if item.arg}
+            parts = [*node.args, *(item.value for item in node.keywords)]
+            if isinstance(node.func, ast.Attribute):
+                parts.append(node.func.value)  # catalog.raw.copy()
+        case _:
+            return set()
+    return named.union(*(_merged_keys(part, known) for part in parts))
+
+
+def _swaps_dialect(node: ast.AST) -> bool:
+    """Whether the node holds a copy of ``catalog.raw`` with another dialect."""
+    return any(_merged_keys(item, {}) >= DIALECT_SWAP for item in ast.walk(node))
+
+
+def _local_keys(function: ast.AST) -> dict[str, set[str]]:
+    """Trace merged keys to the local names assigned in a function."""
+    known: dict[str, set[str]] = {}
+    assignments = [
+        node
+        for node in ast.walk(function)
+        if isinstance(node, ast.Assign | ast.AnnAssign) and node.value
+    ]
+    for node in sorted(assignments, key=lambda item: item.lineno):
+        targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+        for target in targets:
+            match target:
+                case ast.Name(id=name):
+                    keys = _merged_keys(node.value, known)
+                case ast.Subscript(
+                    value=ast.Name(id=name), slice=ast.Constant(value=key)
+                ):
+                    keys = {str(key)}
+                case _:
+                    continue
+            known[name] = known.get(name, set()) | keys
+    return known
+
+
+def duplicates_dialect_helper(source: bytes) -> bool:
+    """Find functions that hand back a retargeted catalog, as the shared helper does.
+
+    Fixtures and swaps that stay inside one test are not helpers.
+    """
+    for node in ast.walk(ast.parse(source)):
+        if not isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
+            continue
+        if node.name.strip("_") == "in_dialect":
+            return True
+        if any("fixture" in ast.unparse(item) for item in node.decorator_list):
+            continue
+        returns_catalog = node.returns is not None and (
+            "SemanticCatalog" in ast.unparse(node.returns)
+        )
+        if returns_catalog and _swaps_dialect(node):
+            return True
+        known = _local_keys(node)
+        if any(
+            _swaps_dialect(item.value)
+            or _merged_keys(item.value, known) >= DIALECT_SWAP
+            for item in ast.walk(node)
+            if isinstance(item, ast.Return) and item.value
+        ):
+            return True
+    return False
+
+
 def duplicates_catalog_fixture(source: bytes) -> bool:
     """Find a plain `catalog` fixture; only a parametrized one may shadow the shared one."""
     for node in ast.walk(ast.parse(source)):
@@ -151,6 +244,12 @@ def main() -> int:
                 )
             )
             or (path.suffix.lower() == ".py" and forbidden_python(blob))
+            or (
+                path.suffix.lower() == ".py"
+                and path.parts[0] == "tests"
+                and path != DIALECT_HELPER
+                and duplicates_dialect_helper(blob)
+            )
             or (
                 path.suffix.lower() == ".py"
                 and path != SHARED_FIXTURES
