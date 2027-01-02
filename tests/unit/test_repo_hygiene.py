@@ -14,6 +14,7 @@ needs_git = pytest.mark.skipif(shutil.which("git") is None, reason="git is requi
 def hygiene(tmp_path: Path, files: dict[str, str]) -> subprocess.CompletedProcess[str]:
     subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
     for name, text in files.items():
+        (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
         (tmp_path / name).write_text(text, encoding="utf-8")
     subprocess.run(["git", "add", "."], cwd=tmp_path, check=True)
     return subprocess.run(
@@ -212,6 +213,44 @@ def test_permitted_lookalikes_pass(tmp_path: Path) -> None:
                 "from .executor import run\n"
                 "from package.execution.executor import Executor\n"
                 'sqlglot.parse_one("select 1")\n'
+            ),
+        },
+    )
+    assert (result.returncode, result.stdout.strip()) == (
+        0,
+        "Repository hygiene passed.",
+    )
+
+
+@needs_git
+@pytest.mark.parametrize(
+    "source",
+    [
+        "@pytest.fixture\ndef catalog(): ...\n",
+        '@pytest.fixture(scope="module")\ndef catalog(): ...\n',
+        "@fixture\ndef catalog(): ...\n",
+        '@pytest.fixture(name="catalog")\ndef load(): ...\n',
+        "class TestPlans:\n    @pytest.fixture\n    def catalog(self): ...\n",
+    ],
+)
+@pytest.mark.parametrize("name", ["tests/unit/test_x.py", "tests/unit/conftest.py"])
+def test_duplicate_catalog_fixture_is_flagged(
+    tmp_path: Path, name: str, source: str
+) -> None:
+    assert_rejected(tmp_path, name, source)
+
+
+@needs_git
+def test_shared_and_parametrized_catalog_fixtures_pass(tmp_path: Path) -> None:
+    result = hygiene(
+        tmp_path,
+        {
+            "tests/conftest.py": "@pytest.fixture\ndef catalog(): ...\n",
+            "tests/test_dialects.py": (
+                "@pytest.fixture(params=DIALECTS)\ndef catalog(request): ...\n"
+            ),
+            "tests/test_other.py": (
+                "@pytest.fixture\ndef hive_catalog(catalog): ...\ndef catalog(): ...\n"
             ),
         },
     )

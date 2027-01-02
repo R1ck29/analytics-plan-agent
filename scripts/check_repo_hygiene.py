@@ -57,6 +57,8 @@ FORBIDDEN_SUFFIXES = {
     ".pyc",
     ".log",
 }
+# The one module that may define the plain `catalog` test fixture.
+SHARED_FIXTURES = PurePosixPath("tests/conftest.py")
 
 
 def forbidden_python(source: bytes) -> bool:
@@ -90,6 +92,26 @@ def forbidden_python(source: bytes) -> bool:
         and node.value.id in sqlglot_names
         for node in nodes
     )
+
+
+def duplicates_catalog_fixture(source: bytes) -> bool:
+    """Find a plain `catalog` fixture; only a parametrized one may shadow the shared one."""
+    for node in ast.walk(ast.parse(source)):
+        if not isinstance(node, ast.FunctionDef):
+            continue
+        for decorator in node.decorator_list:
+            call = decorator if isinstance(decorator, ast.Call) else None
+            target = call.func if call else decorator
+            if "fixture" not in {
+                getattr(target, "attr", None),
+                getattr(target, "id", None),
+            }:
+                continue
+            options = {k.arg: k.value for k in call.keywords} if call else {}
+            name = getattr(options.get("name"), "value", node.name)
+            if name == "catalog" and "params" not in options:
+                return True
+    return False
 
 
 def main() -> int:
@@ -129,6 +151,11 @@ def main() -> int:
                 )
             )
             or (path.suffix.lower() == ".py" and forbidden_python(blob))
+            or (
+                path.suffix.lower() == ".py"
+                and path != SHARED_FIXTURES
+                and duplicates_catalog_fixture(blob)
+            )
         ):
             failures.append(str(path))
     if failures:

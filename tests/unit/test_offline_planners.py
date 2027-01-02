@@ -26,11 +26,6 @@ CASES = [
 ]
 
 
-@pytest.fixture(scope="module")
-def catalog() -> SemanticCatalog:
-    return SemanticCatalog.load()
-
-
 def _request(text: str) -> AnalysisRequest:
     return AnalysisRequest(question=text, as_of_date=date(2026, 6, 30))
 
