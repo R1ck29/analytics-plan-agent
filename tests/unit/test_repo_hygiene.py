@@ -326,6 +326,8 @@ def test_shared_dialect_helper_and_its_uses_pass(tmp_path: Path) -> None:
         '@pytest.fixture(scope="module")\ndef catalog(): ...\n',
         "@fixture\ndef catalog(): ...\n",
         '@pytest.fixture(name="catalog")\ndef load(): ...\n',
+        "@pytest.fixture(params=None)\ndef catalog(): ...\n",
+        "@pytest.fixture(name=None)\ndef catalog(): ...\n",
         "class TestPlans:\n    @pytest.fixture\n    def catalog(self): ...\n",
     ],
 )

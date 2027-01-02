@@ -200,7 +200,12 @@ def duplicates_catalog_fixture(source: bytes) -> bool:
                 getattr(target, "id", None),
             }:
                 continue
-            options = {k.arg: k.value for k in call.keywords} if call else {}
+            # pytest treats an explicit None like an omitted option.
+            options = {
+                k.arg: k.value
+                for k in (call.keywords if call else [])
+                if ast.unparse(k.value) != "None"
+            }
             name = getattr(options.get("name"), "value", node.name)
             if name == "catalog" and "params" not in options:
                 return True
