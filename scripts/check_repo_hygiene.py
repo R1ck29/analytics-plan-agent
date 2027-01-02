@@ -92,6 +92,49 @@ def forbidden_python(source: bytes) -> bool:
     )
 
 
+# The one place where tests retarget a catalog to another dialect.
+DIALECT_HELPER = PurePosixPath("tests/dialects.py")
+
+
+def _swaps_dialect(node: ast.AST) -> bool:
+    """Whether the node holds ``{**catalog.raw, "dialect": ...}``."""
+    return any(
+        isinstance(item, ast.Dict)
+        and any(
+            key is None and isinstance(value, ast.Attribute) and value.attr == "raw"
+            for key, value in zip(item.keys, item.values)
+        )
+        and any(
+            isinstance(key, ast.Constant) and key.value == "dialect"
+            for key in item.keys
+        )
+        for item in ast.walk(node)
+    )
+
+
+def duplicates_dialect_helper(source: bytes) -> bool:
+    """Find functions that hand back a retargeted catalog, as the shared helper does.
+
+    Fixtures and swaps that stay inside one test are not helpers.
+    """
+    for node in ast.walk(ast.parse(source)):
+        if not isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
+            continue
+        if node.name.strip("_") == "in_dialect":
+            return True
+        if any("fixture" in ast.unparse(item) for item in node.decorator_list):
+            continue
+        returns_catalog = node.returns is not None and (
+            "SemanticCatalog" in ast.unparse(node.returns)
+        )
+        if (returns_catalog and _swaps_dialect(node)) or any(
+            isinstance(item, ast.Return) and _swaps_dialect(item)
+            for item in ast.walk(node)
+        ):
+            return True
+    return False
+
+
 def main() -> int:
     failures = []
     for entry in git("ls-files", "--stage", "-z").split(b"\0"):
@@ -129,6 +172,12 @@ def main() -> int:
                 )
             )
             or (path.suffix.lower() == ".py" and forbidden_python(blob))
+            or (
+                path.suffix.lower() == ".py"
+                and path.parts[0] == "tests"
+                and path != DIALECT_HELPER
+                and duplicates_dialect_helper(blob)
+            )
         ):
             failures.append(str(path))
     if failures:

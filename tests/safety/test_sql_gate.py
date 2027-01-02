@@ -2,10 +2,10 @@
 
 from datetime import date
 from decimal import Decimal
-from pathlib import Path
 from typing import Literal
 
 import pytest
+from dialects import in_dialect
 from recorded import REMOVED_ENGINE
 
 from analytics_plan_agent.domain.errors import AnalysisError
@@ -21,15 +21,10 @@ from analytics_plan_agent.sql.gate_models import (
 from analytics_plan_agent.sql.safety import build_raw_query, check_query_static
 
 
-def in_dialect(dialect: SqlDialect) -> SemanticCatalog:
-    loaded = SemanticCatalog.load(Path("configs/semantic.yaml"))
-    return SemanticCatalog({**loaded.raw, "dialect": dialect.value})
-
-
 @pytest.fixture(scope="module", params=list(SqlDialect))
 def catalog(request: pytest.FixtureRequest) -> SemanticCatalog:
     """Every rule in this module holds in each supported dialect."""
-    return in_dialect(request.param)
+    return in_dialect(SemanticCatalog.load(), request.param)
 
 
 START = SqlParameter(kind="date", source="period", value=date(2025, 1, 1))
@@ -532,7 +527,9 @@ def grouped(key: str, metric: str = "COUNT(1)") -> str:
 
 def raw_verdict(sql: str, dialect: SqlDialect) -> tuple[str, str] | None:
     try:
-        build_raw_query(RawSqlDraft(sql=sql), in_dialect(dialect))
+        build_raw_query(
+            RawSqlDraft(sql=sql), in_dialect(SemanticCatalog.load(), dialect)
+        )
     except AnalysisError as err:
         assert err.code == "SQL_SAFETY_REJECTED" and err.rejection is not None
         return err.rejection.reason_code.value, err.rejection.layer.value
@@ -921,7 +918,7 @@ def test_trino_division_by_a_parameter(param: SqlParameter, accepted: bool) -> N
     sql = grouped("f.channel").replace(" LIMIT", " AND COUNT(1) / ? > 1 LIMIT")
     assert sql.count("?") == 1
     draft = RawSqlDraft(sql=sql, params=[param])
-    catalog = in_dialect(SqlDialect.TRINO)
+    catalog = in_dialect(SemanticCatalog.load(), SqlDialect.TRINO)
     if accepted:
         build_raw_query(draft, catalog)
         return
