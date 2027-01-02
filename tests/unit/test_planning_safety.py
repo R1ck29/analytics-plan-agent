@@ -18,11 +18,6 @@ from analytics_plan_agent.semantic.catalog import SemanticCatalog
 from analytics_plan_agent.semantic.public_context import public_context
 
 
-@pytest.fixture(scope="module")
-def catalog() -> SemanticCatalog:
-    return SemanticCatalog.load()
-
-
 @pytest.fixture
 def base_plan() -> dict[str, Any]:
     return {

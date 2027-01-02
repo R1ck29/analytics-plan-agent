@@ -57,6 +57,8 @@ FORBIDDEN_SUFFIXES = {
     ".pyc",
     ".log",
 }
+# The one module that may define the plain `catalog` test fixture.
+SHARED_FIXTURES = PurePosixPath("tests/conftest.py")
 
 
 def forbidden_python(source: bytes) -> bool:
@@ -185,6 +187,31 @@ def duplicates_dialect_helper(source: bytes) -> bool:
     return False
 
 
+def duplicates_catalog_fixture(source: bytes) -> bool:
+    """Find a plain `catalog` fixture; only a parametrized one may shadow the shared one."""
+    for node in ast.walk(ast.parse(source)):
+        if not isinstance(node, ast.FunctionDef):
+            continue
+        for decorator in node.decorator_list:
+            call = decorator if isinstance(decorator, ast.Call) else None
+            target = call.func if call else decorator
+            if "fixture" not in {
+                getattr(target, "attr", None),
+                getattr(target, "id", None),
+            }:
+                continue
+            # pytest treats an explicit None like an omitted option.
+            options = {
+                k.arg: k.value
+                for k in (call.keywords if call else [])
+                if ast.unparse(k.value) != "None"
+            }
+            name = getattr(options.get("name"), "value", node.name)
+            if name == "catalog" and "params" not in options:
+                return True
+    return False
+
+
 def main() -> int:
     failures = []
     for entry in git("ls-files", "--stage", "-z").split(b"\0"):
@@ -227,6 +254,11 @@ def main() -> int:
                 and path.parts[0] == "tests"
                 and path != DIALECT_HELPER
                 and duplicates_dialect_helper(blob)
+            )
+            or (
+                path.suffix.lower() == ".py"
+                and path != SHARED_FIXTURES
+                and duplicates_catalog_fixture(blob)
             )
         ):
             failures.append(str(path))

@@ -16,11 +16,6 @@ from analytics_plan_agent.sql.fingerprint import fingerprint
 from analytics_plan_agent.sql.safety import check_query
 
 
-@pytest.fixture(scope="module")
-def catalog() -> SemanticCatalog:
-    return SemanticCatalog.load()
-
-
 @pytest.fixture(scope="module", params=list(SqlDialect))
 def warehouse(
     request: pytest.FixtureRequest, catalog: SemanticCatalog

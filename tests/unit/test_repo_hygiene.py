@@ -316,3 +316,43 @@ def test_shared_dialect_helper_and_its_uses_pass(tmp_path: Path) -> None:
         0,
         "Repository hygiene passed.",
     )
+
+
+@needs_git
+@pytest.mark.parametrize(
+    "source",
+    [
+        "@pytest.fixture\ndef catalog(): ...\n",
+        '@pytest.fixture(scope="module")\ndef catalog(): ...\n',
+        "@fixture\ndef catalog(): ...\n",
+        '@pytest.fixture(name="catalog")\ndef load(): ...\n',
+        "@pytest.fixture(params=None)\ndef catalog(): ...\n",
+        "@pytest.fixture(name=None)\ndef catalog(): ...\n",
+        "class TestPlans:\n    @pytest.fixture\n    def catalog(self): ...\n",
+    ],
+)
+@pytest.mark.parametrize("name", ["tests/unit/test_x.py", "tests/unit/conftest.py"])
+def test_duplicate_catalog_fixture_is_flagged(
+    tmp_path: Path, name: str, source: str
+) -> None:
+    assert_rejected(tmp_path, name, source)
+
+
+@needs_git
+def test_shared_and_parametrized_catalog_fixtures_pass(tmp_path: Path) -> None:
+    result = hygiene(
+        tmp_path,
+        {
+            "tests/conftest.py": "@pytest.fixture\ndef catalog(): ...\n",
+            "tests/test_dialects.py": (
+                "@pytest.fixture(params=DIALECTS)\ndef catalog(request): ...\n"
+            ),
+            "tests/test_other.py": (
+                "@pytest.fixture\ndef hive_catalog(catalog): ...\ndef catalog(): ...\n"
+            ),
+        },
+    )
+    assert (result.returncode, result.stdout.strip()) == (
+        0,
+        "Repository hygiene passed.",
+    )
